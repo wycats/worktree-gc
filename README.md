@@ -1,6 +1,10 @@
 # worktree-gc
 
-`worktree-gc` triages and cleans stale Git worktrees.
+`worktree-gc` inventories development storage and reclaims eligible generated
+outputs while preserving source and active work. It also triages stale Git
+worktrees. The [maintenance baseline](docs/maintenance-baseline.md) distinguishes
+the nightly path, manual tools, application-owned archival, and retained
+implementations that are not installed features.
 
 It is conservative by default:
 
@@ -699,6 +703,12 @@ Aggregate execution metrics record the helper backend,
 protocol version, helper executable SHA-256, requested-root count, observation
 count, duration, completeness, and any refusal.
 
+Two execution steps probe ownership again while they hold their own locks: the
+Cargo profile reset, once it has the profile locks, and the final check before a
+pull-request worktree removal. Both use the configured backend, so a step is
+judged by the same evidence source that planned it. A profile kept for
+incomplete evidence names the backend and its error in the run record.
+
 The controller narrows routine and pressure requests to actionable worktree
 roots. If a snapshot still exceeds the protocol's 2,048-root request bound, it
 uses bounded batches, requires one protocol version and helper digest across
@@ -730,6 +740,30 @@ delete root or explicitly configured generated directory name. Build caches
 (`.next`, `.turbo`, and `target`) otherwise use a tighter built-in window; other
 names use `generated_days`.
 
+Scheduled generated-directory measurement uses the existing collector's
+completion strategy: within the unchanged 2,000,000-entry global budget, it
+gives a candidate up to the existing 250,000-entry execution ceiling instead of
+splitting the allowance equally among every candidate. The aggregate run manifest retains only root
+identity and completion-attempt counts for ordering the next run. Less-attempted
+roots go first, so a root larger than the per-root ceiling cannot monopolize every
+night. A truncated attempt using only a small leftover allowance does not count
+as a full turn. Roots larger than the per-root ceiling remain incomplete and
+cannot be deleted; they need an explicitly scoped larger diagnostic inventory.
+
+The next scheduled run reads the latest matching-root, matching-mode aggregate
+manifest containing ordering progress. Intervening manual manifests without
+that field are skipped. Dry runs have their own ordering history and cannot
+advance the live schedule. An absent checkpoint starts a fresh rotation; invalid manifests are
+reported and ignored. A root keeps its attempt count while its path, inode, and
+modification time are unchanged. Device and filesystem numbers are left out of
+that comparison because they are reassigned at boot, which would otherwise
+restart the rotation after every restart. A replaced or rewritten root starts
+fresh. Every candidate's bytes
+are measured again, including previously complete roots. The ordering hints
+grant no deletion authority: incomplete measurements, current-use checks,
+protections, source checks and execution revalidation still fail closed. Neither
+the schedule nor cleanup eligibility changes.
+
 When `[cleanup.pull_requests]` is enabled, `worktree-gc` batches GitHub PR
 queries by retained head-branch metadata through the authenticated `gh` CLI,
 then requires an exact PR head-OID match. This finds squash- and rebase-merged
@@ -751,11 +785,26 @@ contended target is deferred to a later run, recorded under
 `~/.local/state/worktree-gc/inbox`), and does not prevent the remaining
 worktrees from being cleaned.
 
+A run with a Cargo lock timeout deletes a `target` directory only while holding
+its Cargo profile locks. A `target` with no `.cargo-lock` gives the run nothing
+to hold, and a missing lock is not evidence that the directory is unused. Such
+a directory is planned as report-only, with that reason, before any measurement
+budget is spent on it. It does not keep a stale worktree that contains it from
+being removed. If the locks disappear between planning and execution, execution
+keeps the directory and records the refusal.
+
 When `[pressure]` is configured, a scheduled run enters pressure mode when any
 configured root has less than `enter_free_space` available. It continues
 reclaiming pressure-only candidates until their filesystem reaches
 `target_free_space`, which provides hysteresis instead of repeatedly crossing a
 single threshold. Routine TTL candidates still run regardless of free space.
+
+Free space is observed per filesystem. Before planning, the run observes each
+configured root and each live worktree inside it. Generated candidates are
+found by planning itself, so their filesystems are checked afterwards: a
+candidate on a filesystem that was not yet observed, such as one behind a
+nested mount, is observed then. If that filesystem is under pressure, the
+candidates are classified once more with it included.
 
 Pressure mode lowers generated-directory and clean-worktree windows to the
 configured values. With `owner_free_generated = true`, pressure cleanup may
@@ -776,12 +825,19 @@ allocation, then the oldest activity. It refreshes and executes one exact
 candidate at a time; clean worktrees come last.
 The aggregate manifest records the policy, initial free-space observations,
 which decisions exist only because of pressure, and final free space after an
-executing run. Generated delete decisions also record logical, allocated, and
+executing run. It also records the path and SHA-256 of the `worktree-gc`
+executable that wrote it, so a run can be matched to an install receipt;
+manifests written by earlier builds have no `executable` field. When execution
+declines a planned action, `execution_metrics.candidate_refusals` records the
+candidate and the reason, and the run summary lists them. Decisions stay as
+planned, while `generated_deletions` and `realized_reclaim_bytes` count what
+was done. Generated delete decisions also record logical, allocated, and
 APFS-private bytes, filesystem identity, evidence time, entries visited, and
 whether the measurement completed. One sequential two-million-entry budget is
-shared across the entire initial plan, with at most 250,000 entries spent on
-one candidate, so very large candidate sets remain bounded, fair, and visibly
-partial. The controller checks live filesystem
+shared across the entire initial plan. One-off cleanup shares this budget with
+at most 250,000 entries per candidate; scheduled cleanup uses the completion
+rotation described above. Incomplete candidates remain visible and retained.
+The controller checks live filesystem
 availability after each deletion and stops once the target is reached.
 
 For a supervised recovery, `execute-generated` consumes one dry-run manifest

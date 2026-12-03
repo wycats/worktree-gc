@@ -392,7 +392,7 @@ fn load_resume_manifest(path: &Path) -> Result<LoadedResumeManifest> {
     })
 }
 
-fn read_bounded(reader: &mut impl Read, max_bytes: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(reader: &mut impl Read, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
         .take(max_bytes.saturating_add(1))
@@ -1384,13 +1384,12 @@ fn measure_artifacts(
     let target_count = targets.len();
     for (position, (path, (identity, indexes))) in targets.iter().enumerate() {
         let remaining_roots = u64::try_from(target_count - position).unwrap_or(u64::MAX);
-        let root_budget = if prefer_completion {
-            remaining_entries.min(max_entries_per_artifact)
-        } else {
-            let fair_share = remaining_entries.saturating_add(remaining_roots.saturating_sub(1))
-                / remaining_roots;
-            max_entries_per_artifact.min(fair_share)
-        };
+        let root_budget = crate::inventory::measurement_budget(
+            remaining_entries,
+            remaining_roots,
+            max_entries_per_artifact,
+            prefer_completion,
+        );
         if root_budget == 0 {
             for index in indexes {
                 artifacts[*index]

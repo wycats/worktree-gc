@@ -12,16 +12,19 @@ use walkdir::WalkDir;
 
 use crate::cargo_incremental::{with_cargo_profile_locks_timeout, TRASH_DIR_NAME};
 use crate::{
-    process_ownership_evidence_for_paths, ProcessOwnershipEvidence, ProcessOwnershipEvidenceKind,
-    SweepCandidateAction,
+    process_ownership_evidence_for_paths_with_policy, OwnershipPolicy, ProcessOwnershipEvidence,
+    ProcessOwnershipEvidenceKind, SweepCandidateAction,
 };
 
 // Cargo build-script outputs commonly live below build/<unit>/out, and
 // generated files can add another directory or two. Keep this bounded while
 // sampling deeply enough that rewriting an existing output is visible.
 const PROFILE_ACTIVITY_SAMPLE_DEPTH: usize = 6;
+/// Fresh ownership of the profiles a reset is about to quarantine, given the
+/// profiles and the Cargo locks this process holds. Returns the profiles a
+/// process owns, or why the evidence cannot show that the others are free.
 type CargoProfileOwnershipProbe<'a> =
-    dyn Fn(&[PathBuf], &[PathBuf]) -> (HashSet<PathBuf>, bool) + 'a;
+    dyn Fn(&[PathBuf], &[PathBuf]) -> std::result::Result<HashSet<PathBuf>, String> + 'a;
 type CargoProfilePlanner<'a> =
     dyn Fn(&Path, &Path, u64, SystemTime) -> Result<CargoProfilePlan> + 'a;
 
@@ -41,6 +44,13 @@ pub struct CargoProfileCandidateDecision {
     pub last_activity: Option<String>,
     pub activity_age_days: Option<u64>,
     pub action: SweepCandidateAction,
+    pub reason: String,
+}
+
+/// A planned profile reset that execution declined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CargoProfileRetention {
+    pub path: PathBuf,
     pub reason: String,
 }
 
@@ -234,6 +244,14 @@ pub(crate) fn plan_cargo_profile_sweep(
     })
 }
 
+/// Reset the stale profiles of one Cargo target directory.
+///
+/// Once the profile locks are held, ownership is probed again with `ownership`,
+/// the backend the run is configured to use. Planning judged these profiles
+/// with that backend's evidence. A different backend may be unable to see the
+/// same processes and would then refuse a reset the plan had grounds for.
+///
+/// Returns the planned resets that were kept.
 pub(crate) fn execute_cargo_profile_reset(
     target_dir: &Path,
     worktree: &Path,
@@ -241,7 +259,8 @@ pub(crate) fn execute_cargo_profile_reset(
     days: u64,
     run_id: &str,
     timeout: Option<Duration>,
-) -> Result<()> {
+    ownership: &OwnershipPolicy,
+) -> Result<Vec<CargoProfileRetention>> {
     execute_cargo_profile_reset_with_ownership(
         target_dir,
         worktree,
@@ -249,7 +268,9 @@ pub(crate) fn execute_cargo_profile_reset(
         days,
         run_id,
         timeout,
-        &profile_ownership_evidence_ignoring_held_locks,
+        &|paths, held_lock_paths| {
+            profile_ownership_evidence_ignoring_held_locks(paths, held_lock_paths, ownership)
+        },
     )
 }
 
@@ -261,7 +282,7 @@ fn execute_cargo_profile_reset_with_ownership(
     run_id: &str,
     timeout: Option<Duration>,
     ownership_probe: &CargoProfileOwnershipProbe<'_>,
-) -> Result<()> {
+) -> Result<Vec<CargoProfileRetention>> {
     execute_cargo_profile_reset_with_probes(
         target_dir,
         worktree,
@@ -284,7 +305,7 @@ fn execute_cargo_profile_reset_with_probes(
     run_id: &str,
     timeout: Option<Duration>,
     probes: CargoProfileExecutionProbes<'_>,
-) -> Result<()> {
+) -> Result<Vec<CargoProfileRetention>> {
     let target_dir = fs::canonicalize(target_dir)
         .with_context(|| format!("failed to resolve {}", target_dir.display()))?;
     let trash_root = target_dir.join(TRASH_DIR_NAME);
@@ -309,9 +330,16 @@ fn execute_cargo_profile_reset_with_probes(
         .filter(|candidate| candidate.cargo_profile.is_some() && candidate.path.exists())
         .collect::<Vec<_>>();
     if planned.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
+    let mut retained = Vec::new();
+    let mut retain = |candidate: &CargoProfileCandidateDecision, reason: &str| {
+        retained.push(CargoProfileRetention {
+            path: candidate.path.clone(),
+            reason: reason.to_string(),
+        });
+    };
     let quarantined = with_cargo_profile_locks_timeout(
         &target_dir,
         worktree,
@@ -330,9 +358,9 @@ fn execute_cargo_profile_reset_with_probes(
                         && refreshed.action == SweepCandidateAction::Delete
                 });
                 if !remains_stale {
-                    eprintln!(
-                        "  keeping Cargo profile refreshed while waiting for its lock {}",
-                        candidate.path.display()
+                    retain(
+                        candidate,
+                        "its Cargo profile was refreshed while waiting for its lock",
                     );
                     continue;
                 }
@@ -346,24 +374,23 @@ fn execute_cargo_profile_reset_with_probes(
                 .iter()
                 .map(|(candidate, _)| candidate.path.clone())
                 .collect::<Vec<_>>();
-            let (open_profiles, complete) = (probes.ownership)(&stale_paths, held_lock_paths);
-            if !complete {
-                for (candidate, _) in stale {
-                    eprintln!(
-                        "  keeping Cargo profile with incomplete ownership evidence {}",
-                        candidate.path.display()
+            let open_profiles = match (probes.ownership)(&stale_paths, held_lock_paths) {
+                Ok(open_profiles) => open_profiles,
+                Err(incomplete) => {
+                    let reason = format!(
+                        "its Cargo profile has incomplete ownership evidence: {incomplete}"
                     );
+                    for (candidate, _) in stale {
+                        retain(candidate, &reason);
+                    }
+                    return Ok(Vec::new());
                 }
-                return Ok(Vec::new());
-            }
+            };
 
             let mut eligible = Vec::new();
             for (candidate, profile) in stale {
                 if open_profiles.contains(&candidate.path) {
-                    eprintln!(
-                        "  keeping Cargo profile owned by a running process {}",
-                        candidate.path.display()
-                    );
+                    retain(candidate, "its Cargo profile is owned by a running process");
                     continue;
                 }
                 eligible.push((candidate, profile));
@@ -422,7 +449,7 @@ fn execute_cargo_profile_reset_with_probes(
         remove_empty_ancestors(&quarantined, &trash_root)?;
         eprintln!("  reset stale Cargo profile {}", original.display());
     }
-    Ok(())
+    Ok(retained)
 }
 
 fn remove_quarantine_entry(path: &Path) -> Result<()> {
@@ -474,21 +501,29 @@ fn remove_empty_trash_root(trash_root: &Path) -> Result<()> {
 fn profile_ownership_evidence_ignoring_held_locks(
     paths: &[PathBuf],
     held_lock_paths: &[PathBuf],
-) -> (HashSet<PathBuf>, bool) {
-    let evidence = process_ownership_evidence_for_paths(paths);
+    ownership: &OwnershipPolicy,
+) -> std::result::Result<HashSet<PathBuf>, String> {
+    let evidence = process_ownership_evidence_for_paths_with_policy(paths, ownership);
     profile_ownership_from_evidence(evidence, held_lock_paths, std::process::id())
 }
 
+/// Profiles that some process owns, setting aside the Cargo locks this process
+/// holds in order to reset them. Incomplete evidence names its backend, so a
+/// refusal shows which probe could not vouch for the profiles.
 fn profile_ownership_from_evidence(
     evidence: ProcessOwnershipEvidence,
     held_lock_paths: &[PathBuf],
     current_pid: u32,
-) -> (HashSet<PathBuf>, bool) {
+) -> std::result::Result<HashSet<PathBuf>, String> {
     if !evidence.complete {
-        return (HashSet::new(), false);
+        return Err(format!(
+            "{} reported {}",
+            evidence.backend,
+            evidence.error.as_deref().unwrap_or("no reason")
+        ));
     }
 
-    let open_profiles = evidence
+    Ok(evidence
         .observations
         .into_iter()
         .filter(|observation| {
@@ -497,8 +532,7 @@ fn profile_ownership_from_evidence(
                 && held_lock_paths.contains(&observation.observed_path))
         })
         .map(|observation| observation.matched_path)
-        .collect();
-    (open_profiles, true)
+        .collect())
 }
 
 fn validated_profile_relative_path(
@@ -762,7 +796,7 @@ mod tests {
         days: u64,
         run_id: &str,
         timeout: Option<Duration>,
-    ) -> Result<()> {
+    ) -> Result<Vec<CargoProfileRetention>> {
         execute_cargo_profile_reset_with_ownership(
             target_dir,
             worktree,
@@ -770,7 +804,7 @@ mod tests {
             days,
             run_id,
             timeout,
-            &|_, _| (HashSet::new(), true),
+            &|_, _| Ok(HashSet::new()),
         )
     }
 
@@ -826,18 +860,25 @@ mod tests {
         let _open_artifact = File::open(profile.join("deps/libfixture-old.rlib"))?;
 
         let owned_profile = fs::canonicalize(&profile)?;
-        execute_cargo_profile_reset_with_ownership(
+        let kept = execute_cargo_profile_reset_with_ownership(
             &target,
             &repo,
             &plan.candidates,
             7,
             "test-run",
             Some(Duration::from_secs(10)),
-            &move |_, _| (HashSet::from([owned_profile.clone()]), true),
+            &|_, _| Ok(HashSet::from([owned_profile.clone()])),
         )?;
 
         assert!(profile.is_dir());
         assert!(profile.join("deps/libfixture-old.rlib").is_file());
+        assert_eq!(
+            kept,
+            [CargoProfileRetention {
+                path: owned_profile,
+                reason: "its Cargo profile is owned by a running process".to_string(),
+            }]
+        );
         Ok(())
     }
 
@@ -848,18 +889,67 @@ mod tests {
         let target = repo.join("target");
         let plan = plan_cargo_profile_sweep(&target, &repo, 7, SystemTime::now())?;
 
-        execute_cargo_profile_reset_with_ownership(
+        let kept = execute_cargo_profile_reset_with_ownership(
             &target,
             &repo,
             &plan.candidates,
             7,
             "test-run",
             Some(Duration::from_secs(10)),
-            &|_, _| (HashSet::new(), false),
+            &|_, _| Err("fixture probe is incomplete".to_string()),
         )?;
 
         assert!(profile.is_dir());
         assert!(profile.join("deps/libfixture-old.rlib").is_file());
+        assert_eq!(
+            kept,
+            [CargoProfileRetention {
+                path: fs::canonicalize(&profile)?,
+                reason:
+                    "its Cargo profile has incomplete ownership evidence: fixture probe is incomplete"
+                        .to_string(),
+            }]
+        );
+        Ok(())
+    }
+
+    /// The December 1 nightly planned with complete evidence from the
+    /// privileged helper, then judged the reset with the default backend, which
+    /// could not see every process, and so kept a stale profile. A helper that
+    /// cannot be reached must be what refuses here: reaching for any other
+    /// backend would either reset the profile or name a different probe.
+    #[test]
+    fn configured_ownership_backend_judges_the_reset() -> Result<()> {
+        let (temp, repo, profile) = fixture()?;
+        age_fixture(&profile)?;
+        let target = repo.join("target");
+        let plan = plan_cargo_profile_sweep(&target, &repo, 7, SystemTime::now())?;
+        let configured = OwnershipPolicy {
+            macos_backend: crate::MacosOwnershipBackend::PrivilegedHelper,
+            helper_socket: temp.path().join("no-helper-is-listening.sock"),
+        };
+
+        let kept = execute_cargo_profile_reset(
+            &target,
+            &repo,
+            &plan.candidates,
+            7,
+            "test-run",
+            Some(Duration::from_secs(10)),
+            &configured,
+        )?;
+
+        assert!(profile.is_dir(), "an unreachable helper must fail closed");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].path, fs::canonicalize(&profile)?);
+        assert!(
+            kept[0].reason.contains(&format!(
+                "incomplete ownership evidence: {} reported",
+                crate::ownership_protocol::PRIVILEGED_OWNERSHIP_BACKEND
+            )),
+            "the configured backend must be the one that judged the reset: {}",
+            kept[0].reason
+        );
         Ok(())
     }
 
@@ -968,7 +1058,7 @@ mod tests {
                     .then(|| owned_profile.clone())
                     .into_iter()
                     .collect();
-                (open, true)
+                Ok(open)
             },
         )?;
         releaser.join().expect("releaser thread panicked")?;
@@ -1097,7 +1187,7 @@ mod tests {
                 ownership: &|paths, _| {
                     probe_calls.set(probe_calls.get() + 1);
                     observed_profiles.set(paths.len());
-                    (HashSet::new(), true)
+                    Ok(HashSet::new())
                 },
                 planner: &|target_dir, worktree, days, now| {
                     planner_calls.set(planner_calls.get() + 1);
@@ -1123,18 +1213,19 @@ mod tests {
         let target = repo.join("target");
         let plan = plan_cargo_profile_sweep(&target, &repo, 7, SystemTime::now())?;
 
-        execute_cargo_profile_reset(
+        let kept = execute_cargo_profile_reset(
             &target,
             &repo,
             &plan.candidates,
             7,
             "test-run",
             Some(Duration::from_secs(10)),
+            &OwnershipPolicy::default(),
         )?;
 
         assert!(
             !profile.exists(),
-            "the reset process must ignore only its own held Cargo lock"
+            "the reset process must ignore only its own held Cargo lock; kept {kept:?}"
         );
         Ok(())
     }
@@ -1177,10 +1268,28 @@ mod tests {
             ],
         };
 
-        let (open, complete) = profile_ownership_from_evidence(evidence, &[held_lock], 42);
+        let open = profile_ownership_from_evidence(evidence, &[held_lock], 42)
+            .expect("complete evidence yields the owned profiles");
 
-        assert!(complete);
         assert_eq!(open, HashSet::from([mapped_profile, foreign_profile]));
+    }
+
+    #[test]
+    fn incomplete_evidence_names_the_probe_that_could_not_vouch() {
+        let evidence = ProcessOwnershipEvidence {
+            observed_at_unix: 1,
+            backend: "macos_libproc".to_string(),
+            protocol_version: None,
+            helper_build_sha256: None,
+            complete: false,
+            error: Some("memory region limit reached".to_string()),
+            observations: Vec::new(),
+        };
+
+        assert_eq!(
+            profile_ownership_from_evidence(evidence, &[], 42),
+            Err("macos_libproc reported memory region limit reached".to_string())
+        );
     }
 
     #[test]

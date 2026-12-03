@@ -53,3 +53,35 @@ jobs:
 
       - name: Check ownership lints
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  maintenance:
+    name: macOS maintenance adapters
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install archive compression tool
+        run: |
+          brew list --versions zstd >/dev/null || brew install zstd
+          case "$(uname -m)" in
+            arm64) /opt/homebrew/bin/zstd --version ;;
+            x86_64) /usr/local/bin/zstd --version ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Check maintained adapters and driver fixtures
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/maintenance-target
+        run: maintenance/check.sh

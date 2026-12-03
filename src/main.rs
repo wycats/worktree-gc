@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use worktree_gc::{
-    add_protection, cleanup, cleanup_repositories_with_ownership, cleanup_roots,
+    add_protection, cleanup, cleanup_repositories_resuming_measurements, cleanup_roots,
     collect_codex_sessions, collect_generated, discover_repositories,
     execute_approved_generated_with_ownership_policy, gateway_storage_report, inventory,
     list_protections, print_cleanup, print_codex_sessions_collect, print_gateway_storage_report,
@@ -1032,6 +1032,8 @@ fn main() -> Result<()> {
             dry_run,
             refresh_repositories,
         } => {
+            let started = std::time::Instant::now();
+            eprintln!("scheduled cleanup: started at {now:?}; dry_run={dry_run}");
             let (config_path, scheduled) = config::load(config.as_deref())?;
             anyhow::ensure!(
                 !scheduled.roots.is_empty(),
@@ -1067,13 +1069,19 @@ fn main() -> Result<()> {
                 refresh_repositories,
                 now,
             )?;
-            let run = cleanup_repositories_with_ownership(
+            let run = cleanup_repositories_resuming_measurements(
                 &scheduled.roots,
                 &repositories,
                 options,
                 scheduled_ownership_policy(&scheduled.ownership, scheduled.cleanup.check_in_use)?,
+                &config::history_files()?,
             )?;
             print_root_cleanup(&run);
+            eprintln!(
+                "scheduled cleanup: completed in {:.1}s; manifest={}",
+                started.elapsed().as_secs_f64(),
+                run.manifest_path.display()
+            );
             if !dry_run {
                 let removed = config::prune_history(scheduled.history.retention_days, now)?;
                 if removed > 0 {

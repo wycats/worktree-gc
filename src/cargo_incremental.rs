@@ -535,19 +535,18 @@ fn cargo_profile_lock_paths(target_dir: &Path, worktree: &Path) -> Result<Vec<Pa
             manifest_path.display()
         )
     })?;
-    let reported_target = canonicalize_if_present(metadata.target_directory.as_std_path());
+    let reported_target = canonicalize_reported_directory(metadata.target_directory.as_std_path())?;
     let reported_build = metadata
         .build_directory
         .as_ref()
-        .and_then(|path| canonicalize_if_present(path.as_std_path()))
+        .map(|path| canonicalize_reported_directory(path.as_std_path()))
+        .transpose()?
+        .flatten()
         .or_else(|| reported_target.clone());
     if reported_target.as_deref() != Some(target_dir.as_path())
         && reported_build.as_deref() != Some(target_dir.as_path())
     {
-        bail!(
-            "{} does not match Cargo's reported target/build directory",
-            target_dir.display()
-        );
+        return Err(CargoTargetMismatch(target_dir).into());
     }
     let build_dir = reported_build.context("Cargo build directory does not exist")?;
     if build_dir != target_dir || !build_dir.starts_with(&worktree) {
@@ -749,6 +748,36 @@ pub(crate) fn is_cargo_lock_timeout(error: &anyhow::Error) -> bool {
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
     })
+}
+
+/// Cargo successfully answered, but this historical target no longer belongs
+/// to its current build layout. Retain it without aborting unrelated cleanup.
+#[derive(Debug)]
+struct CargoTargetMismatch(PathBuf);
+
+impl std::fmt::Display for CargoTargetMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} does not match Cargo's reported target/build directory",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for CargoTargetMismatch {}
+
+pub(crate) fn is_cargo_target_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CargoTargetMismatch>().is_some()
+}
+
+fn canonicalize_reported_directory(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to canonicalize Cargo directory {}", path.display())),
+    }
 }
 
 fn nearest_manifest(target_dir: &Path, worktree: &Path) -> Option<PathBuf> {

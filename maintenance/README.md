@@ -1,0 +1,65 @@
+# Existing machine-maintenance adapters
+
+This directory is the versioned source for the existing Rust history adapter,
+its SDK archive driver, and the exact-batch archive/restore helper. These are
+separate programs with separate recovery contracts, not additional nightly
+collectors. They retain their own lockfiles and macOS deployment assumptions;
+building the public `worktree-gc` crate does not silently install or run them.
+
+Machine-specific paths and qualified identities live in a private
+`deployment.json` beside each installed Rust helper. The history adapter passes
+that exact configuration path to its SDK driver. Runtime state, qualified
+application workers, archive manifests, credentials, checkpoints and restore
+receipts remain at their existing deployment locations and are not included
+here. This is not an automatic enrollment or portable installation interface:
+each configured worker, store and archive still needs its existing qualification.
+
+The versioned example is disabled. A real configuration must be a canonical,
+regular file owned by the running user, with no group/other permissions. Missing,
+disabled, malformed or publicly readable configuration refuses operation; there
+is no discovery or internal-storage fallback. Keep real configurations outside
+the checkout. Moving an existing installation to this source requires carrying
+forward its exact values, preserving checkpoints, and qualifying the delivery.
+
+`history-maintenance check-deployment` and `archive-restore check-deployment`
+validate configuration without starting maintenance or touching archives. This
+does not establish that a worker, volume or database is qualified; normal
+operations retain their independent runtime identity checks.
+
+| Component | Operation | Deployment boundary |
+| --- | --- | --- |
+| `history` | Existing 15-minute/login/mount LaunchAgent; Rust mount/status adapter and JavaScript SDK driver | Replace only at an idle cycle-lock boundary. Keep the job, permissions, checkpoints, registered application workers and archive identities. Refresh the idle registration after replacing the executable. |
+| `archive-restore` | User-approved exact file batches | Verify external restoration and fresh source/current-use evidence before retiring originals. Historical archive packages keep their own restore helper. Never update or delete them implicitly. |
+
+Run `maintenance/check.sh` with an explicit `CARGO_TARGET_DIR` on available build
+storage. Archive creation and its restore fixtures require Homebrew `zstd` at the
+standard macOS prefix (`/opt/homebrew` on Apple Silicon, `/usr/local` on Intel).
+The macOS CI job installs and checks that dependency before this same entry point. It checks both Rust packages,
+private-configuration boundaries and the retained driver scheduling tests.
+The history adapter needs a recent Rust compiler supporting its pinned lockfile;
+this does not raise the main crate's compiler requirement. Tests do not launch
+the production schedule or archive real history. The archive helper's unit tests
+do not replace restore qualification: retain the full extraction/content/
+metadata proofs for each approved batch.
+
+The two application workers remain qualified by their owning VS Code source and
+installed-package hashes. A source-only driver test cannot establish their
+publication/replay/concurrency behavior. Preserve those fixtures and qualification
+receipts when delivering a driver change.
+
+For deployment, record the source commit and built hashes beside the existing
+local activation/rollback record, including the private configuration hash.
+Ship the history driver's `deployment.mjs` alongside it. Installed files are release copies of this
+source, not a second place to develop fixes. Validate the actual background run
+and its result; report-only profile coverage is distinct from automatic archival.
+
+The history catch-up policy gives an above-8-GiB store a 600-second work budget,
+otherwise 180 seconds. An explicit shorter profile budget still wins. This uses
+the existing 900-second schedule and lock, checks time between bounded SDK
+operations, and leaves active capture protections, publication limits and quotas
+unchanged. Sustained success requires measuring full scheduled intervals and
+actual working-file shrink; passing fixtures alone do not establish it.
+
+The archive helper does not yet acquire `worktree-gc` protection-registry locks.
+Keep that gap explicit and check protections during supervised batch preparation;
+do not claim a lease automatically governs retirement through this helper.
