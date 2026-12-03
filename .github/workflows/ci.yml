@@ -34,7 +34,7 @@ jobs:
 
   macos-ownership-helper:
     name: macOS ownership helper
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout
@@ -56,7 +56,7 @@ jobs:
 
   maintenance:
     name: macOS maintenance adapters
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout
