@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 function regularFile(path, privateFile = false) {
@@ -35,6 +36,17 @@ export function qualifiedMaintenanceWorker(path, capture, environment = process.
     { maxSlices: 16, maxDurationMs: 250 }, 'Unqualified value collection bounds');
   const native = join(dirname(receipt.workerPath), 'profile-lock.darwin-arm64.node');
   const files = [receipt.workerPath, native, join(dirname(receipt.workerPath), 'native.cjs')];
+  const requireNative = createRequire(files[2]);
+  const assertNativeSelection = () => {
+    // This loader tries universal bindings before the pinned local arm64 file.
+    // A new parent dependency must not silently change the locking protocol.
+    for (const candidate of ['./profile-lock.darwin-universal.node', '@workspace/profile-lock-darwin-universal']) {
+      try { requireNative.resolve(candidate); }
+      catch (error) { if (error.code === 'MODULE_NOT_FOUND') continue; throw error; }
+      throw new Error('Unqualified universal native binding is resolvable');
+    }
+  };
+  assertNativeSelection();
   const identities = files.map(file => regularFile(file));
   for (const [index, expected] of [receipt.workerSha256, receipt.nativeSha256, receipt.nativeLoaderSha256].entries()) {
     assert.equal(createHash('sha256').update(readFileSync(files[index])).digest('hex'), expected);
@@ -45,6 +57,7 @@ export function qualifiedMaintenanceWorker(path, capture, environment = process.
     assertCurrent() {
       assert.deepEqual(regularFile(path, true), receiptIdentity, 'Maintenance qualification changed');
       files.forEach((file, index) => assert.deepEqual(regularFile(file), identities[index], 'Maintenance worker changed'));
+      assertNativeSelection();
     },
   };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -54,6 +54,18 @@ test('refuses alternate native-loader selection without changing the environment
   }
   qualifiedMaintenanceWorker(f.path, f.capture, { NAPI_RS_FORCE_WASI: 'false' }).assertCurrent();
 }));
+
+test('refuses a universal binding added after qualification without loading it', () => {
+  for (const packaged of [false, true]) fixture(f => {
+    const selected = qualifiedMaintenanceWorker(f.path, f.capture);
+    const path = packaged ? join(f.root, 'node_modules/@workspace/profile-lock-darwin-universal/index.node')
+      : join(f.root, 'profile-lock.darwin-universal.node');
+    if (packaged) mkdirSync(join(f.root, 'node_modules/@workspace/profile-lock-darwin-universal'), { recursive: true });
+    writeFileSync(path, 'not a real native library: resolution must not execute it');
+    assert.throws(() => selected.assertCurrent(), /Unqualified universal/);
+    assert.throws(() => qualifiedMaintenanceWorker(f.path, f.capture), /Unqualified universal/);
+  });
+});
 
 test('refuses nonprivate and redirected qualification, and detects replacement after selection', () => fixture(f => {
   chmodSync(f.path, 0o644);
