@@ -7,9 +7,10 @@ const GiB = 1024 ** 3;
 const body = driver.slice(driver.indexOf('function maintenanceBudgetSeconds('), driver.indexOf('\nconst maintaining'));
 const budget = new Function('GiB', `${body}; return maintenanceBudgetSeconds;`)(GiB);
 
-test('catch-up begins only above twice the working target', () => {
+test('catch-up remains active until the working target is reached', () => {
   assert.equal(budget(4 * GiB), 180);
-  assert.equal(budget(8 * GiB), 180);
+  assert.equal(budget(4 * GiB + 1), 600);
+  assert.equal(budget(8 * GiB), 600);
   assert.equal(budget(8 * GiB + 1), 600);
 });
 
@@ -18,7 +19,10 @@ test('a configured shorter cycle remains authoritative under backlog', () => {
   assert.equal(budget(13 * GiB, 180), 180);
 });
 
-test('catch-up returns to the normal bound when subsequent measured usage recedes', () => {
-  assert.equal(budget(13 * GiB), 600);
-  assert.equal(budget(7 * GiB), 180);
+test('successive fresh measurements do not shorten catch-up at the old threshold', () => {
+  for (const bytes of [13 * GiB, 8 * GiB + 1, 8 * GiB, 7 * GiB, 4 * GiB + 1])
+    assert.equal(budget(bytes), 600);
+  assert.equal(budget(4 * GiB), 180);
+  assert.equal(budget(3 * GiB), 180);
+  assert.equal(budget(5 * GiB), 600);
 });

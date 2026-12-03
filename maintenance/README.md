@@ -54,6 +54,16 @@ keeps the installed worker. A source-only driver test cannot establish their
 publication/replay/concurrency behavior. Preserve those fixtures and qualification
 receipts when delivering a driver change.
 
+An everyday qualification may also include a `hostClient` with `path`, `sha256`,
+`sourceHead`, and `sourceDiffSha256`. Bundle that client's exact qualified SDK
+source with `history/bundle-client.mjs SOURCE OUTPUT ESBUILD_MODULE ZOD_PACKAGE`,
+using existing build dependencies; the Zod version must match the SDK exactly.
+Keep the bundle beside the qualified worker and
+native loader, and retain its build-input manifest and real-worker acceptance.
+The driver verifies its bytes and source identity rather than importing from a
+development checkout's regenerable dependencies. Legacy qualifications retain
+their original source checks; no failed import silently selects another runtime.
+
 A qualified receipt may opt into `valueCollection` with `maxSlices: 16` and
 `maxDurationMs: 250`. This shares one temporary reference scan across bounded,
 separately committed slices; it requires a worker qualified for that behavior.
@@ -67,12 +77,25 @@ Ship the history driver's `deployment.mjs` and `qualified-worker.mjs` alongside 
 source, not a second place to develop fixes. Validate the actual background run
 and its result; report-only profile coverage is distinct from automatic archival.
 
-The history catch-up policy gives an above-8-GiB store a 600-second work budget,
-otherwise 180 seconds. An explicit shorter profile budget still wins. This uses
+The history catch-up policy gives a store above its 4-GiB working target a
+600-second work budget, otherwise 180 seconds. It does not shorten catch-up at
+8 GiB. An explicit shorter profile budget still wins. This uses
 the existing 900-second schedule and lock, checks time between bounded SDK
 operations, and leaves active capture protections, publication limits and quotas
 unchanged. Sustained success requires measuring full scheduled intervals and
 actual working-file shrink; passing fixtures alone do not establish it.
+
+The private everyday `archiveGiB` is a positive whole-GiB allowance that must
+match the SDK's revision-controlled archive policy. It funds existing archive
+allocation, planned growth, and conservative transaction-journal scratch, rather
+than only the final archive file. Size it for the expected retained history and
+temporary journal; increasing it does not allocate those bytes or relax the SDK's
+physical-free-space and active-capture reserves. A finite archive still requires
+capacity monitoring; this allowance is not an unlimited retention promise.
+On a quota or free-space refusal, the driver can halve a pending publication
+group to reduce journal scratch. All SDK admission checks still apply. A
+single-request capacity refusal leaves the request pending and reports the
+failure; it never becomes an oversized-request skip.
 
 The archive helper does not yet acquire `worktree-gc` protection-registry locks.
 Keep that gap explicit and check protections during supervised batch preparation;

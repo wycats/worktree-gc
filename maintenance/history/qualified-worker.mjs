@@ -36,6 +36,18 @@ export function qualifiedMaintenanceWorker(path, capture, environment = process.
     { maxSlices: 16, maxDurationMs: 250 }, 'Unqualified value collection bounds');
   const native = join(dirname(receipt.workerPath), 'profile-lock.darwin-arm64.node');
   const files = [receipt.workerPath, native, join(dirname(receipt.workerPath), 'native.cjs')];
+  const expectedHashes = [receipt.workerSha256, receipt.nativeSha256, receipt.nativeLoaderSha256];
+  if (receipt.hostClient !== undefined) {
+    const client = receipt.hostClient;
+    assert.equal(client.sourceHead, capture.sourceHead, 'Unqualified client source revision');
+    assert.equal(client.sourceDiffSha256, capture.sourceDiffSha256, 'Unqualified client source changes');
+    assert(/^[a-f0-9]{40}$/.test(client.sourceHead)
+      && /^[a-f0-9]{64}$/.test(client.sourceDiffSha256)
+      && /^[a-f0-9]{64}$/.test(client.sha256), 'Invalid client qualification');
+    assert.equal(dirname(client.path), dirname(receipt.workerPath), 'Client must share the qualified native loader');
+    files.push(client.path);
+    expectedHashes.push(client.sha256);
+  }
   const requireNative = createRequire(files[2]);
   const assertNativeSelection = () => {
     // This loader tries universal bindings before the pinned local arm64 file.
@@ -48,11 +60,12 @@ export function qualifiedMaintenanceWorker(path, capture, environment = process.
   };
   assertNativeSelection();
   const identities = files.map(file => regularFile(file));
-  for (const [index, expected] of [receipt.workerSha256, receipt.nativeSha256, receipt.nativeLoaderSha256].entries()) {
+  for (const [index, expected] of expectedHashes.entries()) {
     assert.equal(createHash('sha256').update(readFileSync(files[index])).digest('hex'), expected);
   }
   return {
     workerPath: receipt.workerPath,
+    hostClientPath: receipt.hostClient?.path,
     valueCollection: receipt.valueCollection && Object.freeze({ ...receipt.valueCollection }),
     assertCurrent() {
       assert.deepEqual(regularFile(path, true), receiptIdentity, 'Maintenance qualification changed');

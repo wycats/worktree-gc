@@ -44,6 +44,8 @@ async function run(input, options = {}) {
       },
       async archiveClosedRequests(input) {
         calls.push(['publish', input.requestIds]);
+        if (options.capacityError && input.requestIds.length > options.maxPublish)
+          throw Object.assign(new Error(), { code: options.capacityError });
         if (input.requestIds.length > (options.maxPublish ?? Infinity)
           || input.requestIds.some(id => options.tooLarge?.includes(id))) throw Object.assign(new Error(), {code:'limit'});
         return input.requestIds.map(requestId => ({ requestId }));
@@ -88,6 +90,42 @@ const fresh = () => ({
 test('below target does not select or retire history', async () => {
   const { calls } = await run(fresh(), { bytes: GiB });
   assert.deepEqual(calls, [['reclaim']]);
+});
+
+test('capacity refusals reduce publication scratch while retaining every request', async () => {
+  for (const capacityError of ['footprint_limit', 'free_space_limit']) {
+    const { calls, checkpoint } = await run(fresh(), { candidates: candidates.slice(0, 16),
+      maxPublish: 2, capacityError });
+    assert.deepEqual(calls.filter(([kind]) => kind === 'publish').slice(0, 4)
+      .map(([, ids]) => ids.length), [16, 8, 4, 2]);
+    assert.equal(checkpoint.archived, 16);
+    assert.deepEqual(checkpoint.pendingIds, []);
+    assert.deepEqual(checkpoint.skipped, []);
+  }
+});
+
+test('a singleton capacity refusal remains pending and is never counted or skipped', async () => {
+  for (const capacityError of ['footprint_limit', 'free_space_limit']) {
+    let last;
+    await assert.rejects(run(fresh(), { candidates: candidates.slice(0, 16),
+      maxPublish: 0, capacityError, checkpoint: saved => { last = saved; } }), { code: capacityError });
+    assert.equal(last.pendingBatchLimit, 1);
+    assert.equal(last.pendingIds.length, 16);
+    assert.equal(last.archived, 0);
+    assert.deepEqual(last.skipped, []);
+  }
+});
+
+test('uncertain and identity failures never cause batch subdivision', async () => {
+  for (const capacityError of ['uncertain', 'identity', 'corrupt']) {
+    let last;
+    await assert.rejects(run(fresh(), { candidates: candidates.slice(0, 16),
+      maxPublish: 0, capacityError, checkpoint: saved => { last = saved; } }), { code: capacityError });
+    assert.equal(last.pendingBatchLimit, 16);
+    assert.equal(last.pendingIds.length, 16);
+    assert.equal(last.archived, 0);
+    assert.deepEqual(last.skipped, []);
+  }
 });
 
 test('exhausted selection collects retirement debt from a reset cursor', async () => {

@@ -30,6 +30,24 @@ test('a qualified separate worker binds capture, schema, native locks and immuta
   assert.throws(() => selected.assertCurrent(), /changed/);
 }));
 
+test('a bundled host client binds exact source and bytes independently of development dependencies', () => fixture(f => {
+  const client = join(f.root, 'host-client.mjs');
+  writeFileSync(client, 'client');
+  f.capture.sourceHead = 'b'.repeat(40);
+  f.capture.sourceDiffSha256 = digest('source changes');
+  f.receipt.hostClient = { path: client, sha256: digest('client'),
+    sourceHead: f.capture.sourceHead, sourceDiffSha256: f.capture.sourceDiffSha256 };
+  f.save();
+  const selected = qualifiedMaintenanceWorker(f.path, f.capture);
+  assert.equal(selected.hostClientPath, client);
+  selected.assertCurrent();
+  assert.throws(() => qualifiedMaintenanceWorker(f.path, { ...f.capture, sourceHead: 'c'.repeat(40) }), /source revision/);
+  assert.throws(() => qualifiedMaintenanceWorker(f.path, { ...f.capture, sourceDiffSha256: digest('other') }), /source changes/);
+  writeFileSync(client, 'changed client');
+  assert.throws(() => selected.assertCurrent(), /changed/);
+  assert.throws(() => qualifiedMaintenanceWorker(f.path, f.capture));
+}));
+
 test('only explicitly qualified workers opt in to bounded collection batches', () => fixture(f => {
   assert.equal(qualifiedMaintenanceWorker(f.path, f.capture).valueCollection, undefined);
   f.receipt.valueCollection = { maxSlices: 16, maxDurationMs: 250 }; f.save();

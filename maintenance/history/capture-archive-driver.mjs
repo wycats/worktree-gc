@@ -28,7 +28,8 @@ function everydayProfile(path) {
   assert.equal(profile.storeId, EVERYDAY_STORE);
   assert.equal(profile.globalStorage, EVERYDAY_GLOBAL);
   assert.equal(profile.installedManifest, EVERYDAY_REGISTRY);
-  assert.equal(profile.archiveGiB, 16);
+  assert(Number.isSafeInteger(profile.archiveGiB) && profile.archiveGiB > 0
+    && Number.isSafeInteger(profile.archiveGiB * 1024 ** 3), 'Invalid archive allowance');
   for (const key of ['schemaFingerprint', 'workerSha256', 'nativeSha256', 'sourceDiffSha256']) {
     assert(typeof profile[key] === 'string' && /^[a-f0-9]{64}$/.test(profile[key]), 'Invalid ' + key);
   }
@@ -68,7 +69,7 @@ const MAINTENANCE_WAVE_SIZE = 512;
 const MAINTENANCE_BATCH_SIZE = 16;
 const MAINTENANCE_EVIDENCE_YIELD_MS = 25;
 function maintenanceBudgetSeconds(workingBytes, explicitSeconds) {
-  return explicitSeconds ?? (workingBytes > 8 * GiB ? 600 : 180);
+  return explicitSeconds ?? (workingBytes > 4 * GiB ? 600 : 180);
 }
 const maintaining = process.argv[2] === 'maintain';
 const CHECKPOINT = everydayRoot ? join(everydayRoot, 'checkpoint.json')
@@ -132,7 +133,6 @@ function assertEverydayRuntime() {
   const installed = [fileIdentity(worker), fileIdentity(native), fileIdentity(loader)];
   const database = fileIdentity(DATABASE).slice(0, 2);
   if (!everydayRuntime) {
-    validateEverydaySource();
     assert.equal(realpathSync(INSTALLED), INSTALLED);
     assert.equal(realpathSync(GLOBAL), GLOBAL);
     assert.equal(realpathSync(COLD), COLD);
@@ -145,6 +145,9 @@ function assertEverydayRuntime() {
       ? qualifiedMaintenanceWorker(everyday.maintenanceQualification,
         { ...everyday, nativeLoaderSha256: sha256(readFileSync(loader)) })
       : { workerPath: worker };
+    // A pinned client is a release artifact, independent of development caches.
+    // Legacy qualifications still require their exact source checkout.
+    if (!maintenanceQualification.hostClientPath) validateEverydaySource();
   }
   maintenanceQualification.assertCurrent?.();
   assert.deepEqual(installed, everydayRuntime.installed, 'Qualified everyday runtime changed');
@@ -467,12 +470,18 @@ async function archivePendingBatch() {
         valueRetirement: 'deferred', evidenceRetirement: 'deferred',
       }), 'publish-batch', true);
     } catch (error) {
-      if (error.code !== 'limit') throw error;
+      // A refused source retirement can leave a committed cold copy. The
+      // idempotent replay verifies and reuses it; a smaller publication can
+      // fund less journal scratch without relaxing either device's checks.
+      const capacityRefusal = ['footprint_limit', 'free_space_limit'].includes(error.code);
+      if (error.code !== 'limit' && !capacityRefusal) throw error;
       if (selected.length > 1) {
         checkpoint({ pendingBatchLimit: Math.max(1, Math.floor(selected.length / 2)) });
-        event('split-batch', { count: selected.length, nextLimit: state.pendingBatchLimit });
+        event('split-batch', { count: selected.length, nextLimit: state.pendingBatchLimit, reason: error.code });
         continue;
       }
+      // Lack of capacity is not an oversized request: retain the pending ID.
+      if (capacityRefusal) throw error;
       state.skipped.push({ requestId: selected[0], code: 'limit' });
       checkpoint({ pendingIds: state.pendingIds.slice(1), maintenanceWave: advanceArchiveWave(state.maintenanceWave) });
       event('retained-over-limit', { requestId: selected[0] });
@@ -697,7 +706,7 @@ let token;
 try {
   // A missing source or installed worker must never become a fresh-profile fallback.
   assert(lstatSync(DATABASE).isFile());
-  if (mutates) assertOnlineRuntime();
+  assertOnlineRuntime();
   if (phase === 'first') {
     const backup = JSON.parse(readFileSync(join(ROOT, 'remount-update-rollback.json'), 'utf8'));
     assert.equal(backup.status, 'verified-quiescent-full-byte-copy');
@@ -705,7 +714,11 @@ try {
   }
   assert.equal(realpathSync(GLOBAL), GLOBAL);
   assert(lstatSync(join(INSTALLED, 'dist/storage-history-worker.cjs')).isFile());
-  const { readDirectoryVolumeIdentity } = await import(pathToFileURL(join(SOURCE, 'packages/profile-lock/index.js')));
+  const clientUrl = maintenanceQualification?.hostClientPath
+    ? pathToFileURL(maintenanceQualification.hostClientPath)
+    : pathToFileURL(join(SOURCE, 'src/storage/sqlite/native-storage.ts'));
+  const { readDirectoryVolumeIdentity } = await import(maintenanceQualification?.hostClientPath
+    ? clientUrl : pathToFileURL(join(SOURCE, 'packages/profile-lock/index.js')));
   assert.equal(readDirectoryVolumeIdentity(COLD)?.volumeUuid, VOLUME);
   if (mutates) {
     mkdirSync(LOCK, { mode: 0o700 });
@@ -719,7 +732,7 @@ try {
     }
   }
   if (!everyday || !stopReason) {
-    const { createNativeSQLiteStorage } = await import(pathToFileURL(join(SOURCE, 'src/storage/sqlite/native-storage.ts')));
+    const { createNativeSQLiteStorage } = await import(clientUrl);
     service = createNativeSQLiteStorage({ globalStorageUri: { scheme: 'file', authority: '', fsPath: GLOBAL },
       extensionPath: INSTALLED, extension: { id: 'wycats.vscode-vercel' } },
       maintenanceQualification ? { workerUrl: pathToFileURL(maintenanceQualification.workerPath) } : {});
