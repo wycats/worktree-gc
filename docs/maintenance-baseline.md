@@ -37,8 +37,10 @@ an action, the run records that reason separately from its original plan.
 A historical Cargo target can retain its locks after the project changes its
 configured build directory. Successful Cargo metadata that identifies a different
 target now produces a recorded retention and cleanup continues with later
-candidates. Metadata and filesystem errors still fail the run; they are not
-classified as this expected layout mismatch.
+candidates. During directory deletion and profile reset, metadata and filesystem
+errors still fail the run; they are not classified as this expected layout
+mismatch. The external `cargo-sweep` integration keeps its existing non-fatal
+error-reporting policy.
 
 Pressure preparation lists worktrees and observes their filesystems without
 repeating full candidate discovery. The resulting plan adds any previously
