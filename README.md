@@ -825,8 +825,9 @@ allocation, then the oldest activity. It refreshes and executes one exact
 candidate at a time; clean worktrees come last.
 The aggregate manifest records the policy, initial free-space observations,
 which decisions exist only because of pressure, and final free space after an
-executing run. It also records the path and SHA-256 of the `worktree-gc`
-executable that wrote it, so a run can be matched to an install receipt;
+executing run. It also records the path and SHA-256 of the file observed at the
+`worktree-gc` executable path before planning. Matching this to an install receipt
+requires replacing the installed program only while its job is idle;
 manifests written by earlier builds have no `executable` field. When execution
 declines a planned action, `execution_metrics.candidate_refusals` records the
 candidate and the reason, and the run summary lists them. Decisions stay as

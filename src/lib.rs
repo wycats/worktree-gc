@@ -1933,8 +1933,8 @@ fn cleanup_repositories_with_progress(
     write_root: &dyn Fn(&RootCleanupManifest) -> Result<PathBuf>,
     mut generated_measurement_progress: Option<GeneratedMeasurementProgress>,
 ) -> Result<RootCleanupRun> {
-    // Identify the executable before planning, while it is still the file
-    // this run started from.
+    // Hash the file observed at the executable path before planning.
+    // Deployment must replace that path only while the job is idle.
     let executable = executable_identity::current_executable();
     let capture_open_handles = ownership.capture;
     let preparation_started = Instant::now();
