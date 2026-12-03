@@ -100,3 +100,41 @@ failure; it never becomes an oversized-request skip.
 The archive helper does not yet acquire `worktree-gc` protection-registry locks.
 Keep that gap explicit and check protections during supervised batch preparation;
 do not claim a lease automatically governs retirement through this helper.
+
+## Completed trial retention
+
+External build storage is working space with a finite budget. Moving a trial
+there does not give its outputs indefinite retention. VM guests are not ordinary
+generated build directories: the scheduled collector has no guest-lifecycle or
+evidence-export authority. Adding their parent to the nightly roots does not
+establish a safe cleanup policy.
+
+Use the trial owner's existing run and closeout records, without another job:
+
+- Keep the active trial and one accepted baseline or rollback guest set. Until
+  a replacement is accepted, preserve the previous baseline. Additional sets
+  need a named comparison, unresolved defect, or exact replay requirement, an
+  owner, and a review date. A review date is not deletion authorization.
+- Keep compact reports, transcripts, logs, source revisions, artifact hashes,
+  and reproduction instructions separately from runnable guests. Export and
+  verify unique guest edits, history, or other necessary data before releasing
+  a guest. Logs alone do not establish that all guest data is recoverable.
+- Reuse a qualified artifact cache on the same filesystem; record every live
+  guest or launcher reference before retiring any cache or image generation.
+- At normal trial completion, record confirmed process exit, the exact retained
+  and releasable paths, preservation evidence, and the next review condition.
+  Retire released guests through their owning runtime where supported, or use
+  the existing verified exact-batch archive workflow when full restoration is
+  required. This policy does not authorize deleting existing trials.
+- Before the next trial, check the expected incremental allocation and temporary
+  peak against both the build volume and its physical backing volume, leaving
+  the configured reserve. A fixed free-space minimum alone is insufficient.
+  Apply a refusal to that new trial, not unrelated source work or running jobs.
+
+Measure `worktree-gc inventory` allocation and APFS-private bytes separately.
+Clones can make summed directory sizes much larger than actual reclaim; the
+private-byte sum is a lower bound, not a prediction of peak growth or the space
+released by deleting a whole clone family. Read free space again after retirement.
+Deleting files within a sparse disk image can free reusable space inside the
+image without returning the same space to its physical backing volume. Image
+compaction is a separate, coordinated lifecycle operation, not routine closeout.
