@@ -9,4 +9,4 @@ for package in history archive-restore; do
   cargo clippy --manifest-path "$root/$package/Cargo.toml" --locked --all-targets -- -D warnings
   cargo build --manifest-path "$root/$package/Cargo.toml" --locked --release
 done
-node --test "$root/history/maintenance.test.mjs" "$root/history/budget.test.mjs" "$root/history/deployment.test.mjs"
+node --test "$root/history/maintenance.test.mjs" "$root/history/budget.test.mjs" "$root/history/deployment.test.mjs" "$root/history/qualified-worker.test.mjs"

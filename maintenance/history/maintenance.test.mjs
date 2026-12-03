@@ -335,7 +335,7 @@ test('a dirty legacy checkpoint with pending publication invalidates the old cur
 test('routine collection reclaims pages after positive deletions and skips zero-byte probes', async () => {
   const collection = text.slice(text.indexOf('async function collectValuePage()'), text.indexOf('async function archiveSlice('));
   const execute = new AsyncFunction('state', 'service', 'retryBusy', 'MiB', 'checkpoint', 'reclaim', 'event',
-    'phase', collection + '\nawait collectValuePage();');
+    'phase', 'maintenanceQualification', collection + '\nawait collectValuePage();');
   const calls = [];
   for (const [deletedBytes, removed, maintaining] of [[0, 0, true], [1, 1, true], [0, 0, false]]) {
     const state = { valueCursor: 10, collectedRows: 0, collectedBytes: 0 };
@@ -346,6 +346,25 @@ test('routine collection reclaims pages after positive deletions and skips zero-
     assert.equal(state.valueCursor, 12);
   }
   assert.deepEqual(calls, [97, 96]);
+});
+
+test('qualified batching keeps the oversized-value fallback to exactly one slice', async () => {
+  const collection = text.slice(text.indexOf('async function collectValuePage()'), text.indexOf('async function archiveSlice('));
+  const execute = new AsyncFunction('state', 'service', 'retryBusy', 'MiB', 'checkpoint', 'reclaim', 'event',
+    'phase', 'maintenanceQualification', collection + '\nawait collectValuePage();');
+  const inputs = [], state = { valueCursor: 10, collectedRows: 0, collectedBytes: 0 };
+  const service = { reclamation: { collectUnreferencedValues: async input => {
+    inputs.push(input);
+    if (inputs.length === 1) throw Object.assign(new Error('oversized value'), { code: 'limit' });
+    return { deletedBytes: 16 * 1024 ** 2, deletedRows: 1, nextAfterId: 11, done: false };
+  } } };
+  await execute(state, service, work => work(), 1024 ** 2, fields => Object.assign(state, fields),
+    () => {}, () => {}, 'maintain', { valueCollection: { maxSlices: 16, maxDurationMs: 250 } });
+  assert.deepEqual(inputs, [
+    { afterId: 10, maxRows: 4096, maxBytes: 8 * 1024 ** 2, maxSlices: 16, maxDurationMs: 250 },
+    { afterId: 10, maxRows: 1, maxBytes: 32 * 1024 ** 2, maxSlices: 1 },
+  ]);
+  assert.equal(state.valueCursor, 11);
 });
 
 test('entry validation accepts durable batches and rejects malformed or duplicate pending IDs', () => {

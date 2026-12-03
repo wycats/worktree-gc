@@ -43,13 +43,27 @@ do not replace restore qualification: retain the full extraction/content/
 metadata proofs for each approved batch.
 
 The two application workers remain qualified by their owning VS Code source and
-installed-package hashes. A source-only driver test cannot establish their
+installed-package hashes. An everyday profile may name a private
+`maintenanceQualification` receipt for a separately qualified maintenance worker.
+It must bind the loaded capture-worker hash, schema version and fingerprint, and
+the same native lock-library and loader hashes. The driver checks the worker bytes before use
+and refuses changed files during a cycle. This permits a compatible maintenance
+improvement without replacing the loaded extension; it does not authorize a new
+format or bypass capture compatibility qualification. An absent receipt setting
+keeps the installed worker. A source-only driver test cannot establish their
 publication/replay/concurrency behavior. Preserve those fixtures and qualification
 receipts when delivering a driver change.
 
+A qualified receipt may opt into `valueCollection` with `maxSlices: 16` and
+`maxDurationMs: 250`. This shares one temporary reference scan across bounded,
+separately committed slices; it requires a worker qualified for that behavior.
+The time budget is checked between slices, not a hard deadline for a scan or a
+SQLite operation. The one-value oversized fallback stays at one slice. Workers
+without this receipt field keep the existing collection behavior.
+
 For deployment, record the source commit and built hashes beside the existing
 local activation/rollback record, including the private configuration hash.
-Ship the history driver's `deployment.mjs` alongside it. Installed files are release copies of this
+Ship the history driver's `deployment.mjs` and `qualified-worker.mjs` alongside it. Installed files are release copies of this
 source, not a second place to develop fixes. Validate the actual background run
 and its result; report-only profile coverage is distinct from automatic archival.
 

@@ -1,4 +1,5 @@
 import { readDeployment } from './deployment.mjs';
+import { qualifiedMaintenanceWorker } from './qualified-worker.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -40,6 +41,8 @@ function everydayProfile(path) {
   assert(profile.archiveDirectory.startsWith(ARCHIVE_MOUNT + sep), 'Everyday archive must be on the qualified volume');
   assert(profile.cycleSeconds === undefined || (Number.isSafeInteger(profile.cycleSeconds)
     && profile.cycleSeconds >= 1 && profile.cycleSeconds <= 180), 'Invalid everyday cycle budget');
+  assert(profile.maintenanceQualification === undefined || (typeof profile.maintenanceQualification === 'string'
+    && isAbsolute(profile.maintenanceQualification)), 'Invalid maintenance qualification path');
   return profile;
 }
 
@@ -125,7 +128,8 @@ function assertEverydayRuntime() {
 
   const worker = join(INSTALLED, 'dist/storage-history-worker.cjs');
   const native = join(INSTALLED, 'dist/profile-lock.darwin-arm64.node');
-  const installed = [fileIdentity(worker), fileIdentity(native)];
+  const loader = join(INSTALLED, 'dist/native.cjs');
+  const installed = [fileIdentity(worker), fileIdentity(native), fileIdentity(loader)];
   const database = fileIdentity(DATABASE).slice(0, 2);
   if (!everydayRuntime) {
     validateEverydaySource();
@@ -137,8 +141,12 @@ function assertEverydayRuntime() {
     identityDatabase = new DatabaseSync(DATABASE, { readOnly: true });
     identityDatabase.exec('PRAGMA busy_timeout=1000');
     everydayRuntime = { installed, database };
-    maintenanceQualification = { workerPath: worker };
+    maintenanceQualification = everyday.maintenanceQualification
+      ? qualifiedMaintenanceWorker(everyday.maintenanceQualification,
+        { ...everyday, nativeLoaderSha256: sha256(readFileSync(loader)) })
+      : { workerPath: worker };
   }
+  maintenanceQualification.assertCurrent?.();
   assert.deepEqual(installed, everydayRuntime.installed, 'Qualified everyday runtime changed');
   assert.deepEqual(database, everydayRuntime.database, 'Everyday database was replaced');
   const meta = identityDatabase.prepare('SELECT schema_version,schema_fingerprint,store_id FROM history_store_meta WHERE singleton=1').get();
@@ -353,13 +361,14 @@ async function collectValuePage() {
   try {
     result = await retryBusy(() => service.reclamation.collectUnreferencedValues({
       afterId: state.valueCursor, maxRows: 4096, maxBytes: 8 * MiB,
+      ...maintenanceQualification?.valueCollection,
     }), 'collect-values', true);
   } catch (error) {
     if (error.code !== 'limit') throw error;
     // Native values can individually reach16MiB. Keep the normal WAL batch
     // small, but permit one such value without skipping it or stalling forever.
     result = await retryBusy(() => service.reclamation.collectUnreferencedValues({
-      afterId: state.valueCursor, maxRows: 1, maxBytes: 32 * MiB,
+      afterId: state.valueCursor, maxRows: 1, maxBytes: 32 * MiB, maxSlices: 1,
     }), 'collect-large-value', true);
   }
   state.collectionPages = (state.collectionPages ?? 0) + 1;
