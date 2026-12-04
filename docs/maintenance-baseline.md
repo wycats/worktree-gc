@@ -116,3 +116,30 @@ external archive growing does not by itself establish local space recovery.
 Keep current state and immutable run receipts separate. A failed or incomplete
 run must not appear healthy because a previous manifest or log still exists.
 Disk free-space changes include other work; they are not exact per-batch reclaim.
+
+## Reclamation under low free space
+
+The history driver has no blanket internal free-space floor. Its pinned storage
+worker admits each operation using fresh measurements, that operation's journal
+and relocation allowance, outstanding archive promises, and live response credits.
+Deletion itself can require temporary writes, so this does not authorize writes
+on a full disk or lower the worker's reserves. The physical archive backing-disk
+guard, runtime identity, time budget and memory bound remain independent checks.
+
+A native `free_space_limit` during scheduled maintenance is a checkpointed pause,
+with the refusing operation and fresh cycle metrics retained. Quota, identity,
+measurement and uncertain failures still require attention. After a publication
+or evidence-cleanup refusal, the driver can spend the remaining cycle collecting
+already-unreferenced values through the same SDK. It retains every pending request
+and the publication wave, resumes a partial collection cursor next cycle, and does
+not retry the refused publication within that cycle. Collection and reclamation
+must pass their own admission checks; they cannot spend reserved response space.
+
+`maintenance/history/free-space-acceptance.mjs` verifies the qualified bundled
+worker with disposable real SQLite stores and simulated free-byte observations.
+It checks refusal at insufficient space, publication replay, collection and actual
+file shrink below the former floor, retained active-response credits and exact
+archive restoration. Run it with the deployment's qualified native runtime,
+bundled client, worker and a disposable archive parent; it never fills a disk or
+opens production history. Operational acceptance still requires a fresh scheduled
+cycle, distinguishing checkpointed progress from global free-space fluctuations.

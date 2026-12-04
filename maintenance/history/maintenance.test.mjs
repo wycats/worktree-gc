@@ -71,12 +71,23 @@ async function run(input, options = {}) {
     async () => ({ allocatedBytes: bytes }),
     async () => {
       calls.push(['collect', state.valueCursor]);
+      if (options.collectionError) throw Object.assign(new Error(), {
+        code: options.collectionError, operation: 'collect-values',
+      });
       const page = options.collection?.[collectionIndex++] ?? { afterId: 4000, done: true };
       checkpoint({ valueCursor: page.afterId, valuesDone: page.done });
       if (page.done) bytes = 3 * GiB;
       if (page.stop) allowed = false;
     },
-    async () => { calls.push(['reclaim']); }, async () => options.sleep?.(), work => work(), assert, GiB, 1024 ** 2, '/synthetic',
+    async () => {
+      calls.push(['reclaim']);
+      if (options.reclaimError) throw Object.assign(new Error(), {
+        code: options.reclaimError, operation: 'reclaim-pages',
+      });
+    }, async () => options.sleep?.(), async (work, operation) => {
+      try { return await work(); }
+      catch (error) { error.operation = operation; throw error; }
+    }, assert, GiB, 1024 ** 2, '/synthetic',
     kind => {
       if (kind === 'archive' && ++completed === options.stopAfterArchives) allowed = false;
     });
@@ -104,8 +115,8 @@ test('capacity refusals reduce publication scratch while retaining every request
   }
 });
 
-test('a singleton capacity refusal remains pending and is never counted or skipped', async () => {
-  for (const capacityError of ['footprint_limit', 'free_space_limit']) {
+test('a singleton quota refusal still needs attention and is never counted or skipped', async () => {
+  for (const capacityError of ['footprint_limit']) {
     let last;
     await assert.rejects(run(fresh(), { candidates: candidates.slice(0, 16),
       maxPublish: 0, capacityError, checkpoint: saved => { last = saved; } }), { code: capacityError });
@@ -114,6 +125,71 @@ test('a singleton capacity refusal remains pending and is never counted or skipp
     assert.equal(last.archived, 0);
     assert.deepEqual(last.skipped, []);
   }
+});
+
+test('a refused publication yields to existing collection debt and retains every pending ID', async () => {
+  const input = { ...fresh(), valuesDone: false, valueCursor: 0,
+    maintenanceWave: { phase: 'archive', requests: 75 }, waveStartedAt: 1,
+    pendingIds: ['request-76'], pendingBatchLimit: 1 };
+  const first = await run(input, { maxPublish: 0, capacityError: 'free_space_limit',
+    collection: [{ afterId: 4096, done: false, stop: true }] });
+  assert.deepEqual(first.calls, [['reclaim'], ['publish', ['request-76']], ['collect', 0]]);
+  assert.equal(first.checkpoint.status, 'maintenance-checkpointed');
+  assert.equal(first.checkpoint.stopReason, 'operation-free-space');
+  assert.equal(first.checkpoint.errorOperation, 'publish-batch');
+  assert.equal(first.checkpoint.valueCursor, 4096);
+  assert.deepEqual(first.checkpoint.pendingIds, input.pendingIds);
+  assert.deepEqual(first.checkpoint.maintenanceWave, input.maintenanceWave);
+  assert.equal(first.checkpoint.archived, 0);
+  assert.deepEqual(first.checkpoint.skipped, []);
+  const second = await run(first.checkpoint, { maxPublish: 0, capacityError: 'free_space_limit' });
+  assert.deepEqual(second.calls.at(-1), ['collect', 4096]);
+  assert.equal(second.checkpoint.latestCapacity.allocatedBytes, 3 * GiB);
+  const resumed = await run(second.checkpoint, { bytes: 3 * GiB });
+  assert.equal(resumed.checkpoint.archived, 1);
+  assert.deepEqual(resumed.checkpoint.pendingIds, []);
+  assert.equal(resumed.checkpoint.capacityPause, null);
+  assert.equal(resumed.checkpoint.errorCode, null);
+});
+
+test('native free-space refusal checkpoints each operation without spinning', async () => {
+  for (const [option, operation] of [['reclaimError', 'reclaim-pages'],
+    ['collectionError', 'collect-values'], ['evidenceError', 'collect-evidence']]) {
+    const input = { ...fresh(), ...(option === 'collectionError' ? { valuesDone: false } : {}) };
+    const result = await run(input, { [option]: 'free_space_limit' });
+    assert.equal(result.checkpoint.status, 'maintenance-checkpointed');
+    assert.equal(result.checkpoint.stopReason, 'operation-free-space');
+    assert.equal(result.checkpoint.errorOperation, operation);
+    assert.deepEqual(result.checkpoint.skipped, []);
+    assert(result.calls.length < 8);
+  }
+});
+
+test('collection cannot bypass its own reserve when publication is refused', async () => {
+  const input = { ...fresh(), valuesDone: false, pendingIds: ['request-1'],
+    maintenanceWave: { phase: 'archive', requests: 1 } };
+  const result = await run(input, { maxPublish: 0, capacityError: 'free_space_limit',
+    collectionError: 'free_space_limit' });
+  assert.deepEqual(result.checkpoint.pendingIds, input.pendingIds);
+  assert.equal(result.checkpoint.valueCursor, input.valueCursor);
+  assert.deepEqual(result.checkpoint.capacityPause.collectionRefusal,
+    { code: 'free_space_limit', operation: 'collect-values' });
+  for (const collectionError of ['uncertain', 'identity', 'corrupt', 'measurement_failed'])
+    await assert.rejects(run(input, { maxPublish: 0, capacityError: 'free_space_limit', collectionError }),
+      { code: collectionError });
+});
+
+test('partial evidence cleanup makes its newly unreferenced values eligible for relief', async () => {
+  let slices = 0;
+  const result = await run(fresh(), { evidence: () => {
+    if (++slices === 1) return { kind: 'collected', deletedRows: 1, deletedBytes: 10 };
+    throw Object.assign(new Error(), { code: 'free_space_limit' });
+  } });
+  assert.deepEqual(result.calls.at(-1), ['collect', 0]);
+  assert.deepEqual(result.checkpoint.pendingIds, ['request-1']);
+  assert.equal(result.checkpoint.evidenceRows, 1);
+  assert.equal(result.checkpoint.archived, 0);
+  assert.equal(result.checkpoint.errorOperation, 'collect-evidence');
 });
 
 test('uncertain and identity failures never cause batch subdivision', async () => {

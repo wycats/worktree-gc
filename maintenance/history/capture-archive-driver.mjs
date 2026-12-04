@@ -219,7 +219,9 @@ function guard() {
   }
   if (!stopReason && Date.now() >= deadline) stopReason = maintaining ? 'cycle-budget' : 'bounded-run-review';
   if (!stopReason && process.memoryUsage().rss > GiB) stopReason = 'RSS-limit';
-  if (!stopReason && freeBytes(GLOBAL) < 5 * GiB) stopReason = 'internal-free-space';
+  // The qualified worker admits each mutation against fresh free space,
+  // journal scratch, pending archive promises and active response credits.
+  // A blanket internal floor would also forbid the operations that free space.
   if (!stopReason && freeBytes(deployment.physical_ssd) < 2 * GiB) stopReason = 'physical-SSD-free-space';
   return !stopReason;
 }
@@ -509,6 +511,10 @@ async function archivePendingBatch() {
         }
         state.evidenceRows = (state.evidenceRows ?? 0) + cleaned.deletedRows;
         state.evidenceBytes = (state.evidenceBytes ?? 0) + cleaned.deletedBytes;
+        // A partially cleaned request can already leave unreferenced values.
+        // If the next slice is refused, the relief scan must include that debt.
+        state.valueCursor = 0;
+        state.valuesDone = false;
         // The durable pending ID already makes evidence replay safe. Persist
         // these counters at request completion, bounded exit or error instead
         // of forcing two fsyncs per slice. An abrupt exit can lose only recent
@@ -523,7 +529,7 @@ async function archivePendingBatch() {
 
 // Keep using the qualified publication, evidence, value and page operations.
 // The SDK protects live capture heads and rechecks closure.
-async function maintain() {
+async function maintainWave(progress) {
   if (state.maintenanceWave === undefined) {
     // Legacy checkpoints do not distinguish a dirty partial wave from a scan
     // already underway. Complete that debt once, after any pending publication.
@@ -543,7 +549,7 @@ async function maintain() {
 
   await reclaim(64);
   const capturedBefore = Date.now();
-  let scanned = 0, exhausted = false;
+  let exhausted = false;
   // Match the existing idempotent protocol before making any new selection.
   if (state.pendingIds.length && guard()) {
     await archivePendingBatch();
@@ -577,7 +583,7 @@ async function maintain() {
         capturedBefore, scanLimit: 256,
         ...(state.selectionCursor ? { after: state.selectionCursor } : {}),
       }), 'select-candidates');
-      scanned += page.scanned;
+      progress.scanned += page.scanned;
       const selected = page.candidates.slice(0, Math.min(MAINTENANCE_BATCH_SIZE,
         MAINTENANCE_WAVE_SIZE - state.maintenanceWave.requests));
       if (!selected.length) {
@@ -598,8 +604,38 @@ async function maintain() {
       await sleep(100);
     }
   }
-  checkpoint({ status: 'maintenance-checkpointed', stopReason: stopReason ?? null,
-    latestCapacity: await capacity(), lastCycleScanned: scanned, errorCode: null, errorOperation: null });
+}
+
+async function maintain() {
+  const progress = { scanned: 0 };
+  let capacityPause = null;
+  try {
+    await maintainWave(progress);
+  } catch (error) {
+    // A native admission refusal is resumable; identity, uncertain outcomes,
+    // measurement failures and quota-policy failures still need attention.
+    if (error.code !== 'free_space_limit') throw error;
+    capacityPause = { code: error.code, operation: error.operation ?? null };
+    event('capacity-pause', capacityPause);
+    if (['publish-batch', 'collect-evidence'].includes(error.operation)) {
+      // Publication/evidence can need more scratch than value collection.
+      // Collect existing debt through the same reference-checked SDK, without
+      // clearing pending IDs, advancing selection, or retrying the publication
+      // in this cycle. A partial scan resumes at its checkpoint next cycle.
+      try {
+        while (!state.valuesDone && guard()) await collectValuePage();
+      } catch (reliefError) {
+        if (reliefError.code !== 'free_space_limit') throw reliefError;
+        capacityPause.collectionRefusal = {
+          code: reliefError.code, operation: reliefError.operation ?? null,
+        };
+      }
+    }
+  }
+  checkpoint({ status: 'maintenance-checkpointed',
+    stopReason: stopReason ?? (capacityPause ? 'operation-free-space' : null),
+    latestCapacity: await capacity(), lastCycleScanned: progress.scanned, capacityPause,
+    errorCode: capacityPause?.code ?? null, errorOperation: capacityPause?.operation ?? null });
 }
 
 function requestCounts() {
