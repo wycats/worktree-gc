@@ -96,9 +96,8 @@ fn load_source(path: &Path, byte_budget: &mut u64) -> SourceObservation {
             "retention owner is missing"
         );
         ensure!(
-            !record.current_full_guest_sets.is_empty()
-                && record.current_full_guest_sets.len() <= MAX_TRIAL_PATHS,
-            "expected 1..={MAX_TRIAL_PATHS} current guest sets"
+            record.current_full_guest_sets.len() <= MAX_TRIAL_PATHS,
+            "expected at most {MAX_TRIAL_PATHS} current guest sets"
         );
         for guest in &record.current_full_guest_sets {
             ensure!(
@@ -229,6 +228,11 @@ fn collect_retention(sources: &[PathBuf], max_entries: u64) -> RetentionReport {
                 "Retention record changed or became unavailable during reporting: {e}"
             ));
         }
+        // A normal owner closeout can remove the last member. Keep its source
+        // and retained dependencies visible without inventing a completed family.
+        if record.current_full_guest_sets.is_empty() {
+            continue;
+        }
         let mut family = assess(
             Family {
                 id: format!("{} — {}", record.owner, source.path.display()),
@@ -286,6 +290,9 @@ impl RetentionReport {
                     record.owner, record.state, record.review_at
                 );
                 println!("    next closeout: {}", record.next_closeout);
+                if record.current_full_guest_sets.is_empty() {
+                    println!("    no current full guest sets recorded");
+                }
                 for guest in &record.current_full_guest_sets {
                     println!(
                         "    retained {}: {} (review: {})",

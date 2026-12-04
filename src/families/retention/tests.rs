@@ -47,7 +47,7 @@ fn membership_changes_come_from_owner_record_without_another_index() {
         }));
     fs::create_dir(root.join("trial-b")).unwrap();
     write_record(&root, &owner);
-    let next = collect_retention(&[path], MAX_ENTRIES);
+    let next = collect_retention(std::slice::from_ref(&path), MAX_ENTRIES);
     assert_eq!(next.families[0].members.len(), 2);
     assert_ne!(first.sources[0].sha256, next.sources[0].sha256);
     assert!(next.families[0]
@@ -59,6 +59,12 @@ fn membership_changes_come_from_owner_record_without_another_index() {
         fs::read(root.join("trial-a/disk")).unwrap(),
         b"retained unique bytes"
     );
+    owner["currentFullGuestSets"] = json!([]);
+    write_record(&root, &owner);
+    let closed = collect_retention(&[path], MAX_ENTRIES);
+    assert!(closed.families.is_empty());
+    assert!(closed.sources[0].issues.is_empty());
+    assert_eq!(closed.sources[0].retained_dependencies.len(), 2);
 }
 
 #[test]
