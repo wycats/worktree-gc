@@ -9,6 +9,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+mod retention;
+pub use retention::{append_retention_report, RetentionReport};
+
 const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MEMBERS: usize = 4096;
@@ -323,9 +326,14 @@ fn assess(
         .iter()
         .filter_map(|m| m.filesystem.as_ref())
         .collect();
-    let complete = members.iter().all(|m| m.complete) && filesystems.len() == 1;
+    let disjoint = family.members.iter().enumerate().all(|(i, member)| {
+        family.members[..i]
+            .iter()
+            .all(|m| !overlaps(&member.path, &m.path))
+    });
+    let complete = disjoint && members.iter().all(|m| m.complete) && filesystems.len() == 1;
     if !complete {
-        reasons.push("Measurements incomplete, conflicting, or on different filesystems; no family reclaim floor".into());
+        reasons.push("Measurements incomplete, overlapping, conflicting, or on different filesystems; no family reclaim floor".into());
     }
     let private_floor_bytes = complete
         .then(|| {
@@ -433,6 +441,18 @@ pub fn collect_families(options: FamilyCollectOptions) -> Result<FamilyReport> {
             families.push(assess(family, &measurements, &mut evidence));
         }
     }
+    order_assessments(&mut families);
+    Ok(FamilyReport {report_version:1,authority:"report_only_owner_record_correlation",inventory_manifest:options.inventory_manifest,
+        inventory_sha256:digest(&inventory_bytes),inventory_observed_at_unix:inventory.generated_at_unix,
+        family_manifest_sha256:hashes,families,limits:[
+            "Saved observations only: no current liveness, path identity, protection, or deletion approval is established.",
+            "Evidence digests bind existing owner assertions and verification contracts; archive bytes are not rehashed or restored.",
+            "Nonprivate allocation is a review signal, not guaranteed family reclaim; other references may survive outside the family. Family totals are non-additive.",
+            "Use the existing exact-batch workflow and fresh safety checks for retirement. Measure volume free space afterward; sparse-image backing capacity and compaction are separate.",
+        ]})
+}
+
+fn order_assessments(families: &mut [FamilyAssessment]) {
     for i in 0..families.len() {
         for j in i + 1..families.len() {
             if families[i].declaration.members.iter().any(|a| {
@@ -465,14 +485,6 @@ pub fn collect_families(options: FamilyCollectOptions) -> Result<FamilyReport> {
             f.declaration.id.clone(),
         )
     });
-    Ok(FamilyReport {report_version:1,authority:"report_only_owner_record_correlation",inventory_manifest:options.inventory_manifest,
-        inventory_sha256:digest(&inventory_bytes),inventory_observed_at_unix:inventory.generated_at_unix,
-        family_manifest_sha256:hashes,families,limits:[
-            "Saved observations only: no current liveness, path identity, protection, or deletion approval is established.",
-            "Evidence digests bind existing owner assertions and verification contracts; archive bytes are not rehashed or restored.",
-            "Nonprivate allocation is a review signal, not guaranteed family reclaim; other references may survive outside the family. Family totals are non-additive.",
-            "Use the existing exact-batch workflow and fresh safety checks for retirement. Measure volume free space afterward; sparse-image backing capacity and compaction are separate.",
-        ]})
 }
 
 pub fn print_family_report(report: &FamilyReport) {
@@ -482,6 +494,13 @@ pub fn print_family_report(report: &FamilyReport) {
         report.inventory_observed_at_unix,
         report.inventory_manifest.display()
     );
+    print_assessments(&report.families);
+    for limit in report.limits {
+        println!("{limit}");
+    }
+}
+
+fn print_assessments(families: &[FamilyAssessment]) {
     for (state, title) in [
         (
             ReviewState::RecordedCompleted,
@@ -494,7 +513,7 @@ pub fn print_family_report(report: &FamilyReport) {
         (ReviewState::RecordedRetired, "Recorded retired families"),
     ] {
         println!("\n{title}:");
-        for family in report.families.iter().filter(|f| f.state == state) {
+        for family in families.iter().filter(|f| f.state == state) {
             let size = |n: Option<u64>| {
                 n.map(crate::format_bytes)
                     .unwrap_or_else(|| "unavailable".into())
@@ -518,9 +537,6 @@ pub fn print_family_report(report: &FamilyReport) {
                 );
             }
         }
-    }
-    for limit in report.limits {
-        println!("{limit}");
     }
 }
 

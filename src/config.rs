@@ -14,6 +14,14 @@ pub(crate) struct Config {
     pub ownership: OwnershipConfig,
     pub pressure: PressureConfig,
     pub history: HistoryConfig,
+    pub reports: ReportConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ReportConfig {
+    /// Existing owner records, not a second list of artifact members.
+    pub maintainer_retention: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -399,10 +399,45 @@ discovered artifact.
 
 ### Completed artifact families
 
-`collect families` adds a family review lane to the existing inventory workflow.
-It uses the owner's existing retention, verification and recovery records; it
-does not scan archives, repeat restoration, run a new background job or delete
-anything:
+The normal `scheduled` report can read an existing Maintainer trial retention
+record directly. Enroll the record once in private configuration:
+
+```toml
+[reports]
+maintainer_retention = ["/private/trials/current/RETENTION.json"]
+```
+
+Each run (including `scheduled --dry-run`) reads `currentFullGuestSets` afresh,
+so adding or retiring a trial in the owner's record does not require editing
+another index. The report carries the record's digest, owner, recorded state,
+per-trial retention reasons and review dates, next closeout, and retained
+cache/baseline references. It appears in both the normal console report and
+the aggregate manifest's `retention_review` field.
+
+This first adapter supports the Maintainer `currentFullGuestSets` shape: `owner`,
+`state`, `cache`, `preservedBaseline`, `previousGuestReleaseAuthorizedByThisRecord`,
+`reviewAt`, and `nextCloseout`, with guest entries containing `path`, `reason`,
+and `reviewAt`. `additionalPreservedGuestSet` and `compactExports` are optional.
+It does not guess membership from other JSON shapes or directory names. Missing,
+malformed, changed, or unsupported records are visible report issues and do not
+abort unrelated cleanup.
+
+All guest sets imported by this adapter remain **retained**. A stopped trial,
+passed check, old review date, compact export, or release flag does not establish
+retirement authority. Referenced caches and baselines are shown separately;
+they can retain shared blocks and are never scanned or counted again as family
+members. The report is appended after cleanup and cannot add deletion candidates.
+
+Measurements reuse the inventory scanner on the exact guest-set paths, bounded
+to 20,000 entries total and 5,000 per path (at most 128 paths and 16 records).
+After three seconds no more path scans start; a filesystem call already in
+progress is not forcibly interrupted. Missing paths, symlinks, aliases,
+overlaps, and incomplete scans cannot yield a summed reclaim floor. No archive
+payload is read and no restore is repeated.
+
+For retrospective investigation or a different owner's explicit evidence,
+`collect families` still correlates a supplied family declaration with saved
+inventory:
 
 ```sh
 worktree-gc collect families \
@@ -411,8 +446,8 @@ worktree-gc collect families \
   --json > family-review.json
 ```
 
-A small private index names the related paths and points to existing records by
-SHA-256. Keep it beside the owner's retention records, outside the public repo.
+A supplied private declaration names the related paths and points to existing
+records by SHA-256. It is not needed by the scheduled Maintainer adapter.
 `--family-manifest` is repeatable. A minimal example is:
 
 ```json
@@ -452,7 +487,7 @@ snapshot family; external clone references can still prevent shared-block
 reclamation. Do not group unrelated paths merely by size, name or age: the
 lineage reference must support the owner's declared relationship.
 
-Only exact saved inventory nodes are correlated. Complete, disjoint members on
+Only exact inventory nodes are correlated. Complete, disjoint members on
 one filesystem get a summed private floor; missing, conflicting, incomplete or
 cross-filesystem observations do not. Overlapping families are explicitly
 non-additive. Missing or changed proof records leave the family unresolved.

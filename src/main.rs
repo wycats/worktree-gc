@@ -1097,12 +1097,16 @@ fn main() -> Result<()> {
                 refresh_repositories,
                 now,
             )?;
-            let run = cleanup_repositories_resuming_measurements(
+            let mut run = cleanup_repositories_resuming_measurements(
                 &scheduled.roots,
                 &repositories,
                 options,
                 scheduled_ownership_policy(&scheduled.ownership, scheduled.cleanup.check_in_use)?,
                 &config::history_files()?,
+            )?;
+            worktree_gc::append_retention_report(
+                &mut run,
+                &scheduled.reports.maintainer_retention,
             )?;
             print_root_cleanup(&run);
             eprintln!(

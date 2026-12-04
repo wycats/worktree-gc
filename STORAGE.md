@@ -148,8 +148,16 @@ copying Gateway schema knowledge or repeating the exact-path subpass.
 
 ### Completed-family review
 
-`collect families` correlates a private owner-maintained family index with an
-existing inventory. The index identifies lineage, every related member's
+Scheduled cleanup reads configured Maintainer `currentFullGuestSets` retention
+records directly and appends an advisory section to its normal output and
+aggregate manifest. Owner records remain the only membership source. Their
+retention reasons, review dates, cache/baseline references, and hashes travel
+with bounded exact-path inventory observations. Unknown or inaccessible records
+are reported, not silently dropped. These imported families remain retained;
+neither source release flags nor report ordering feed cleanup execution.
+
+The standalone `collect families` command additionally correlates an explicitly
+supplied family declaration with existing inventory. It identifies lineage, every related member's
 disposition, and digest-pinned references to existing release, verification and
 recovery records. These are owner assertions with observation times, not new
 cleanup authority. A recorded retirement moves a family out of the opportunity
@@ -162,12 +170,13 @@ largest member's nonprivate allocation. This is a salience measure, not a byte
 estimate or bound on whole-family reclaim. It neither sums allocated clone
 sizes nor infers extent sharing from filenames. All exact, complete members
 must share a filesystem before their private floors are added. Overlapping
-members within a family are rejected; overlapping families are non-additive.
+members within an explicit declaration are rejected; overlapping owner-record
+members get no summed floor, and overlapping families are non-additive.
 Missing measurements or changed evidence remain explicit and cannot silently
 become zero-sized or ready-to-delete candidates.
 
-This fills the prioritization gap without modifying cleanup execution or
-scheduling. The same exact-batch preservation and revalidation workflow still
+This fills the prioritization gap using the existing scheduled report, without
+modifying cleanup execution or adding a job. The same exact-batch preservation and revalidation workflow still
 governs retirement; realized volume-space changes establish the outcome.
 
 ### Machine coverage ledger

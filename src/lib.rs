@@ -53,7 +53,10 @@ pub use exact_generated::{
     ApprovedGeneratedExecutionRun,
 };
 pub use executable_identity::ExecutableIdentity;
-pub use families::{collect_families, print_family_report, FamilyCollectOptions, FamilyReport};
+pub use families::{
+    append_retention_report, collect_families, print_family_report, FamilyCollectOptions,
+    FamilyReport, RetentionReport,
+};
 pub use gateway_storage::{
     gateway_storage_report, print_gateway_storage_report, GatewayStorageOptions,
     GatewayStorageReport, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES,
@@ -251,6 +254,9 @@ pub struct RootCleanupManifest {
     pub generated_measurement_progress: Option<GeneratedMeasurementProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_metrics: Option<ExecutionMetrics>,
+    /// Advisory post-cleanup correlation; never input to an execution plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_review: Option<RetentionReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2052,6 +2058,7 @@ fn cleanup_repositories_with_progress(
         repositories,
         generated_measurement_progress,
         execution_metrics: execution_metrics.clone(),
+        retention_review: None,
     };
     let manifest_path = write_root(&manifest)?;
 
@@ -4040,6 +4047,9 @@ pub fn print_root_triage(report: &RootTriageReport) {
 }
 
 pub fn print_root_cleanup(run: &RootCleanupRun) {
+    if let Some(report) = &run.manifest.retention_review {
+        report.print();
+    }
     let removed_worktrees = run
         .manifest
         .repositories
@@ -10902,6 +10912,7 @@ mod tests {
         };
         let manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
             executable: None,
             generated_measurement_progress: None,
             mode: CleanupMode::DryRun,
@@ -11072,6 +11083,7 @@ mod tests {
         let path = temp.path().join("aggregate.json");
         let mut manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
             executable: None,
             generated_measurement_progress: None,
             mode: CleanupMode::Execute,
@@ -12618,6 +12630,7 @@ mod tests {
         let filesystem = filesystem_key(&first)?;
         let manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
             executable: None,
             generated_measurement_progress: None,
             mode: CleanupMode::Execute,
