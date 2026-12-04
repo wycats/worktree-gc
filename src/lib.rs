@@ -5,6 +5,7 @@ pub mod codex_migration;
 mod codex_sessions;
 mod exact_generated;
 mod executable_identity;
+mod families;
 mod gateway_storage;
 mod generated;
 mod github_pr;
@@ -52,6 +53,7 @@ pub use exact_generated::{
     ApprovedGeneratedExecutionRun,
 };
 pub use executable_identity::ExecutableIdentity;
+pub use families::{collect_families, print_family_report, FamilyCollectOptions, FamilyReport};
 pub use gateway_storage::{
     gateway_storage_report, print_gateway_storage_report, GatewayStorageOptions,
     GatewayStorageReport, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES,

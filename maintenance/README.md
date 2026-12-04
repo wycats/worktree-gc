@@ -194,6 +194,12 @@ Measure `worktree-gc inventory` allocation and APFS-private bytes separately.
 Clones can make summed directory sizes much larger than actual reclaim; the
 private-byte sum is a lower bound, not a prediction of peak growth or the space
 released by deleting a whole clone family. Read free space again after retirement.
+Use the existing inventory with `worktree-gc collect families` to review related
+completed outputs together. Its private index links these same owner closeout,
+archive proof and recovery records rather than introducing a second retention
+system. Include retained baseline members and mark completed retirements with
+their existing receipt. The review signal does not grant deletion authority or
+replace a proof's original recovery contract; see the root README for the schema.
 Deleting files within a sparse disk image can free reusable space inside the
 image without returning the same space to its physical backing volume. Image
 compaction is a separate, coordinated lifecycle operation, not routine closeout.

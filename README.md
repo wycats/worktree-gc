@@ -397,6 +397,73 @@ Use `--json` for the complete structured opportunity run. `--top` affects only
 the bounded human sections; the durable collector manifest retains every
 discovered artifact.
 
+### Completed artifact families
+
+`collect families` adds a family review lane to the existing inventory workflow.
+It uses the owner's existing retention, verification and recovery records; it
+does not scan archives, repeat restoration, run a new background job or delete
+anything:
+
+```sh
+worktree-gc collect families \
+  --inventory-manifest inventory.json \
+  --family-manifest /private/cleanup/related-artifacts.json \
+  --json > family-review.json
+```
+
+A small private index names the related paths and points to existing records by
+SHA-256. Keep it beside the owner's retention records, outside the public repo.
+`--family-manifest` is repeatable. A minimal example is:
+
+```json
+{
+  "family_version": 1,
+  "families": [{
+    "id": "finished-experiment",
+    "owner": "experiment owner",
+    "observed_at_unix": 1796400000,
+    "membership_complete": true,
+    "lineage": {"path": "/private/cleanup/original-experiment.json", "sha256": "<actual record digest>"},
+    "members": [{
+      "path": "/builds/experiment/benchmark-copy",
+      "disposition": "regenerable",
+      "release": {"path": "/private/cleanup/owner-release.json", "sha256": "<actual record digest>"}
+    }]
+  }]
+}
+```
+
+List the whole related set, including retained baselines. Member dispositions
+are `active`, `retained`, `unknown`, `regenerable`, or `archived`. `archived`
+requires `release`, `verification`, and `recovery` references, each with the
+same `path`/`sha256` structure. These reference the original proof's actual
+contract; a partial restore is not upgraded to full verification. No archive
+bytes are read. After retirement, add a family-level `retirement` reference to
+the existing completion receipt so it leaves the opportunity queue without
+discarding the historical measurements. Never rewrite old proof records to
+satisfy a newer contract.
+
+The human report separates recorded completed, retained/unresolved, and retired
+families. Completed families with large nonprivate allocation receive a review
+lane ahead of ordinary private-floor ordering. The signal is the **largest
+single member's nonprivate allocation**, never the sum of clone sizes and never
+a family reclaim estimate. A small private floor cannot hide a large completed
+snapshot family; external clone references can still prevent shared-block
+reclamation. Do not group unrelated paths merely by size, name or age: the
+lineage reference must support the owner's declared relationship.
+
+Only exact saved inventory nodes are correlated. Complete, disjoint members on
+one filesystem get a summed private floor; missing, conflicting, incomplete or
+cross-filesystem observations do not. Overlapping families are explicitly
+non-additive. Missing or changed proof records leave the family unresolved.
+Inputs and evidence reads are bounded, and their hashes and observation times
+remain in the report. This is a snapshot of recorded facts, **not current
+liveness, source identity, protection or deletion authority**. Refresh the
+inventory/owner records when preparing an actual batch, retain its approved
+recovery contract, and use the existing exact-batch retirement checks. Measure
+volume free space afterward, distinguishing image capacity from physical SSD
+space. No nightly deletion policy changes.
+
 ### Recoverable archived-child migration (opt-in, macOS)
 
 `codex-migration` packages the verified external-backup → first-party migration

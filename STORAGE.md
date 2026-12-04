@@ -146,6 +146,30 @@ execution surface. Its versioned JSON report is independently readable so a
 later machine-wide survey can compose the completed correlation without
 copying Gateway schema knowledge or repeating the exact-path subpass.
 
+### Completed-family review
+
+`collect families` correlates a private owner-maintained family index with an
+existing inventory. The index identifies lineage, every related member's
+disposition, and digest-pinned references to existing release, verification and
+recovery records. These are owner assertions with observation times, not new
+cleanup authority. A recorded retirement moves a family out of the opportunity
+queue. No archive payload is scanned or restored by this report.
+
+Individual private floors omit shared extents whose last references may all
+belong to a completed family. The report therefore gives recorded completed
+families with nonprivate allocation a separate review lane, ordered by the
+largest member's nonprivate allocation. This is a salience measure, not a byte
+estimate or bound on whole-family reclaim. It neither sums allocated clone
+sizes nor infers extent sharing from filenames. All exact, complete members
+must share a filesystem before their private floors are added. Overlapping
+members within a family are rejected; overlapping families are non-additive.
+Missing measurements or changed evidence remain explicit and cannot silently
+become zero-sized or ready-to-delete candidates.
+
+This fills the prioritization gap without modifying cleanup execution or
+scheduling. The same exact-batch preservation and revalidation workflow still
+governs retirement; realized volume-space changes establish the outcome.
+
 ### Machine coverage ledger
 
 The generated-opportunity collector owns repository discovery and report-only

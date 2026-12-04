@@ -7,19 +7,19 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use worktree_gc::{
     add_protection, cleanup, cleanup_repositories_resuming_measurements, cleanup_roots,
-    collect_codex_sessions, collect_generated, discover_repositories,
+    collect_codex_sessions, collect_families, collect_generated, discover_repositories,
     execute_approved_generated_with_ownership_policy, gateway_storage_report, inventory,
-    list_protections, print_cleanup, print_codex_sessions_collect, print_gateway_storage_report,
-    print_generated_collect, print_inventory, print_root_cleanup, print_root_triage, print_triage,
-    remove_protection, renew_protection, triage, triage_roots, CleanupOptions,
-    CodexSessionCollectOptions, GatewayStorageOptions, GeneratedCollectOptions, GeneratedDirConfig,
-    InventoryOptions, OwnershipPolicy, PressurePolicy, PullRequestPolicy, SweepLimit,
-    SweepStrategy, SweepTool, TriageOptions, DEFAULT_CODEX_SESSION_MAX_ENTRIES,
-    DEFAULT_GATEWAY_EXACT_MAX_ENTRIES, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES_PER_UNIT,
-    DEFAULT_GENERATED_DAYS, DEFAULT_GENERATED_DELETE_NAMES,
-    DEFAULT_GENERATED_DISCOVERY_MAX_ENTRIES, DEFAULT_GENERATED_MAX_ENTRIES_PER_ARTIFACT,
-    DEFAULT_GENERATED_OPPORTUNITY_TOP, DEFAULT_PROTECTION_TTL_DAYS, DEFAULT_STALE_DAYS,
-    MAX_PROTECTION_TTL_DAYS,
+    list_protections, print_cleanup, print_codex_sessions_collect, print_family_report,
+    print_gateway_storage_report, print_generated_collect, print_inventory, print_root_cleanup,
+    print_root_triage, print_triage, remove_protection, renew_protection, triage, triage_roots,
+    CleanupOptions, CodexSessionCollectOptions, FamilyCollectOptions, GatewayStorageOptions,
+    GeneratedCollectOptions, GeneratedDirConfig, InventoryOptions, OwnershipPolicy, PressurePolicy,
+    PullRequestPolicy, SweepLimit, SweepStrategy, SweepTool, TriageOptions,
+    DEFAULT_CODEX_SESSION_MAX_ENTRIES, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES,
+    DEFAULT_GATEWAY_EXACT_MAX_ENTRIES_PER_UNIT, DEFAULT_GENERATED_DAYS,
+    DEFAULT_GENERATED_DELETE_NAMES, DEFAULT_GENERATED_DISCOVERY_MAX_ENTRIES,
+    DEFAULT_GENERATED_MAX_ENTRIES_PER_ARTIFACT, DEFAULT_GENERATED_OPPORTUNITY_TOP,
+    DEFAULT_PROTECTION_TTL_DAYS, DEFAULT_STALE_DAYS, MAX_PROTECTION_TTL_DAYS,
 };
 
 #[derive(Debug, Parser)]
@@ -246,6 +246,18 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CollectorCommand {
+    /// Review related artifacts together using saved inventory and existing retention/proof records
+    Families {
+        #[arg(long, value_name = "PATH")]
+        inventory_manifest: PathBuf,
+        #[arg(long = "family-manifest", value_name = "PATH", required = true)]
+        family_manifests: Vec<PathBuf>,
+        #[arg(
+            long,
+            help = "Write the complete report-only family assessment as JSON"
+        )]
+        json: bool,
+    },
     /// Inventory generated build and dependency roots across Git repositories
     Generated {
         #[arg(value_name = "PATH", required = true)]
@@ -903,6 +915,22 @@ fn main() -> Result<()> {
                 "collect takes domain roots as positional arguments; do not pass --repo or --root"
             );
             match command {
+                CollectorCommand::Families {
+                    inventory_manifest,
+                    family_manifests,
+                    json,
+                } => {
+                    let report = collect_families(FamilyCollectOptions {
+                        inventory_manifest,
+                        family_manifests,
+                    })?;
+                    if json {
+                        serde_json::to_writer_pretty(std::io::stdout().lock(), &report)?;
+                        println!();
+                    } else {
+                        print_family_report(&report);
+                    }
+                }
                 CollectorCommand::Generated {
                     roots,
                     generated_days,
@@ -1603,6 +1631,47 @@ helper_socket = "unused-helper.sock"
             "generated",
             "/tmp/one",
             "--execute",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn family_collector_requires_records_and_has_no_execution_surface() {
+        let args = [
+            "worktree-gc",
+            "collect",
+            "families",
+            "--inventory-manifest",
+            "/tmp/inventory.json",
+            "--family-manifest",
+            "/tmp/one.json",
+            "--family-manifest",
+            "/tmp/two.json",
+            "--json",
+        ];
+        let cli = Cli::try_parse_from(args).expect("family review CLI should parse");
+        match cli.command {
+            Command::Collect {
+                command:
+                    CollectorCommand::Families {
+                        inventory_manifest,
+                        family_manifests,
+                        json,
+                    },
+            } => {
+                assert_eq!(inventory_manifest, PathBuf::from("/tmp/inventory.json"));
+                assert_eq!(family_manifests.len(), 2);
+                assert!(json);
+            }
+            _ => unreachable!(),
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--execute"])).is_err());
+        assert!(Cli::try_parse_from([
+            "worktree-gc",
+            "collect",
+            "families",
+            "--inventory-manifest",
+            "/tmp/inventory.json"
         ])
         .is_err());
     }
