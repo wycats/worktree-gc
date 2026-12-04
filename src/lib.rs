@@ -7035,7 +7035,16 @@ fn execute_worktree_removals(
             ProtectionGuardOutcome::Protected(lease) => {
                 refuse(protection_refusal_reason(&lease));
             }
-            ProtectionGuardOutcome::Executed(result) => result?,
+            ProtectionGuardOutcome::Executed(result) => {
+                if let Err(error) = result {
+                    // Git can refuse one checkout (or remove only part of it).
+                    // Record that failure without skipping independent cleanup.
+                    // Protection-registry errors still propagate above.
+                    refuse(format!(
+                        "Git worktree removal failed (checkout may be partially removed); no force retry: {error:#}"
+                    ));
+                }
+            }
         }
     }
 
@@ -7833,14 +7842,19 @@ fn git_bytes<const N: usize>(cwd: &Path, args: [&str; N]) -> Result<Vec<u8>> {
 }
 
 fn git_status_command<const N: usize>(cwd: &Path, args: [&OsStr; N]) -> Result<()> {
-    let status = Command::new("git")
+    let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .status()
+        .output()
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
 
-    if !status.success() {
-        bail!("git command failed in {}", cwd.display());
+    if !output.status.success() {
+        bail!(
+            "git command failed in {} ({}): {}",
+            cwd.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     Ok(())
@@ -11602,6 +11616,109 @@ mod tests {
         assert_eq!(metrics.repository_refreshes, 1);
         assert_eq!(metrics.generated_deletions, 1);
         revalidate_pressure_worktree(&executed.manifest.repositories[0].manifest, &repo)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refused_git_removal_does_not_abort_later_routine_or_pressure_cleanup() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let blocked = temp.path().join("a-blocked");
+        let removable = temp.path().join("b-removable");
+        add_worktree(&repo, &blocked, "blocked-branch")?;
+        add_worktree(&repo, &removable, "removable-branch")?;
+        let blocked = fs::canonicalize(blocked)?;
+        let removable = fs::canonicalize(removable)?;
+        let (_later_temp, later_repo) = init_repo()?;
+        let later_repo = fs::canonicalize(later_repo)?;
+        let routine_cache = later_repo.join(".turbo");
+        let pressure_cache = repo.join(".turbo");
+        for (cache, age_days) in [(&routine_cache, 40), (&pressure_cache, 2)] {
+            fs::create_dir(cache)?;
+            fs::write(cache.join("artifact"), "regenerable fixture")?;
+            let modified = system_time_to_unix(SystemTime::now())
+                .context("invalid fixture time")?
+                - age_days * 86_400;
+            set_mtime(&cache.join("artifact"), modified)?;
+            set_mtime(cache, modified)?;
+        }
+        let aggregate_path = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate_path.clone())
+        };
+        let locked = Cell::new(false);
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            if phase == format!("routine_execute:{}", repo.display()) && !locked.replace(true) {
+                // Refuse the planned removal in Git itself, after fresh planning.
+                // No permission dependence or process-global command mock.
+                git_output(&repo, ["worktree", "lock", blocked.to_str().unwrap()]).unwrap();
+            }
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+        let run = cleanup_repositories_with_capture(
+            &[fs::canonicalize(temp.path())?, later_repo.clone()],
+            &[repo.clone(), later_repo],
+            CleanupOptions {
+                execute: true,
+                stale_days: 30,
+                generated_days: 30,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::default(),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: Some(fixture_pressure_policy(
+                    fs4::total_space(&repo)?,
+                    fs4::total_space(&repo)?,
+                )),
+                pull_requests: None,
+                now: SystemTime::now(),
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(blocked.join("README.md").exists(), "no forced removal");
+        assert!(!removable.exists(), "later worktree must still be removed");
+        assert!(
+            !routine_cache.exists(),
+            "later repository must still run: {:#?}",
+            run.manifest
+        );
+        assert!(
+            !pressure_cache.exists(),
+            "pressure cleanup must still run: {:#?}",
+            run.manifest
+        );
+        let metrics = run.manifest.execution_metrics.as_ref().unwrap();
+        assert!(metrics.pressure_epochs > 0);
+        let refusals = &metrics.candidate_refusals;
+        assert_eq!(refusals.len(), 1, "{refusals:#?}");
+        assert_eq!(refusals[0].candidate, blocked);
+        assert!(refusals[0].reason.contains("locked"), "{refusals:#?}");
+        assert!(refusals[0].reason.contains("no force retry"));
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&aggregate_path)?)?;
+        assert_eq!(
+            persisted["execution_metrics"]["candidate_refusals"][0]["reason"],
+            refusals[0].reason
+        );
+        assert!(persisted["pressure"]["final_observations"].is_array());
+        git_output(&repo, ["worktree", "unlock", blocked.to_str().unwrap()])?;
         Ok(())
     }
 

@@ -830,7 +830,12 @@ executing run. It also records the path and SHA-256 of the file observed at the
 requires replacing the installed program only while its job is idle;
 manifests written by earlier builds have no `executable` field. When execution
 declines a planned action, `execution_metrics.candidate_refusals` records the
-candidate and the reason, and the run summary lists them. Decisions stay as
+candidate and the reason, and the run summary lists them. When Git refuses a
+worktree removal, its exit status and error are
+recorded, then independent routine and pressure cleanup continue. There is no
+force retry or permission repair, and the failed checkout may be partially
+removed. Errors establishing protection or ownership safety still retain their
+existing fail-closed behavior. Decisions stay as
 planned, while `generated_deletions` and `realized_reclaim_bytes` count what
 was done. Generated delete decisions also record logical, allocated, and
 APFS-private bytes, filesystem identity, evidence time, entries visited, and
