@@ -34,6 +34,26 @@ test('runtime identity, physical backing, memory and deadline guards remain auth
   assert.equal(guardAt({ deadline: 0 }).stopReason, 'cycle-budget');
 });
 
+test('the collection deadline does not disguise a publication capacity pause as healthy', async () => {
+  const source = driver.slice(driver.indexOf('async function maintain()'), driver.indexOf('\nfunction requestCounts()'));
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const state = { valuesDone: false, pendingIds: ['retained'] };
+  await new AsyncFunction('state', `
+    let stopReason;
+    const maintainWave = async () => { throw Object.assign(new Error(), {
+      code: 'free_space_limit', operation: 'publish-batch' }); };
+    const guard = () => !stopReason;
+    const collectValuePage = async () => { stopReason = 'cycle-budget'; };
+    const capacity = async () => ({ allocatedBytes: 1 });
+    const checkpoint = fields => Object.assign(state, fields), event = () => {};
+    ${source}
+    await maintain();
+  `)(state);
+  assert.equal(state.stopReason, 'operation-free-space');
+  assert.equal(state.capacityPause.collectionStopReason, 'cycle-budget');
+  assert.deepEqual(state.pendingIds, ['retained']);
+});
+
 test('a capacity-paused cycle retains fresh progress accounting rather than the previous cycle', async () => {
   const start = driver.indexOf('  if (maintaining) {', driver.indexOf('async function run()'));
   const body = driver.slice(start, driver.indexOf("  } else if (phase === 'early-collect')", start)) + '\n}';

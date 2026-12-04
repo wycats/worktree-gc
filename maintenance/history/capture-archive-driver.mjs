@@ -632,8 +632,9 @@ async function maintain() {
       }
     }
   }
+  if (capacityPause && stopReason) capacityPause.collectionStopReason = stopReason;
   checkpoint({ status: 'maintenance-checkpointed',
-    stopReason: stopReason ?? (capacityPause ? 'operation-free-space' : null),
+    stopReason: capacityPause ? 'operation-free-space' : (stopReason ?? null),
     latestCapacity: await capacity(), lastCycleScanned: progress.scanned, capacityPause,
     errorCode: capacityPause?.code ?? null, errorOperation: capacityPause?.operation ?? null });
 }
@@ -655,7 +656,8 @@ async function run() {
     return;
   }
   assert.notEqual(state.status, 'uncertain', 'Inspect the durable pending outcome before resuming');
-  checkpoint({ phase, status: 'running', stopReason: null, initialCapacity: state.initialCapacity ?? initial });
+  checkpoint({ phase, status: 'running', stopReason: null, errorCode: null, errorOperation: null,
+    capacityPause: null, initialCapacity: state.initialCapacity ?? initial });
 
   if (maintaining) {
     // A larger backlog gets more work in this same scheduled invocation.
