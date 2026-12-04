@@ -14,6 +14,11 @@ use std::process::{Command, Stdio};
 use tempfile::{Builder, NamedTempFile};
 
 mod capture_db;
+mod metadata;
+mod provenance;
+
+#[cfg(test)]
+mod metadata_tests;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -36,7 +41,7 @@ struct Group {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Proof {
     id: String,
     archive_sha256: String,
@@ -44,6 +49,89 @@ struct Proof {
     entries: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_sample_entries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restoration: Option<Restoration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ExtractionMetadata {
+    AppleDouble,
+    Pax,
+}
+
+impl ExtractionMetadata {
+    fn verification_command(command: &str) -> Option<Self> {
+        match command {
+            "verify" => Some(Self::AppleDouble),
+            "verify-pax" => Some(Self::Pax),
+            _ => None,
+        }
+    }
+
+    fn tar_option(self) -> &'static str {
+        match self {
+            Self::AppleDouble => "--mac-metadata",
+            Self::Pax => "--no-mac-metadata",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Restoration {
+    version: u32,
+    metadata: ExtractionMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<provenance::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance_report: Option<provenance::ReportReference>,
+}
+
+impl Proof {
+    fn require_retirement_contract(&self) -> Result<()> {
+        if self.restoration.is_none() {
+            return Err("Legacy archive proof: reverify with this helper before retirement, or use the archive's bundled legacy helper under its original approval".into());
+        }
+        self.extraction_metadata()?;
+        Ok(())
+    }
+
+    fn extraction_metadata(&self) -> Result<ExtractionMetadata> {
+        let Some(contract) = &self.restoration else {
+            // Historical packages retain the extraction semantics they verified.
+            return Ok(ExtractionMetadata::AppleDouble);
+        };
+        match (
+            contract.version,
+            contract.provenance,
+            contract.provenance_report.as_ref(),
+        ) {
+            (1, None, None) => (),
+            (2, Some(provenance::Policy::ReportChangedOrAdded), Some(report))
+                if self.restored_sample_entries.is_none() =>
+            {
+                report.validate_shape(&self.id)?
+            }
+            _ => return Err("Unsupported or incomplete archive restoration contract".into()),
+        }
+        if contract.metadata == ExtractionMetadata::Pax && self.restored_sample_entries.is_some() {
+            return Err("PAX metadata restoration requires a full restore proof".into());
+        }
+        Ok(contract.metadata)
+    }
+
+    fn validate_provenance_report(&self, dir: &Path) -> Result<()> {
+        self.extraction_metadata()?;
+        if let Some(report) = self
+            .restoration
+            .as_ref()
+            .and_then(|r| r.provenance_report.as_ref())
+        {
+            report.validate_file(dir, &self.id)?;
+        }
+        Ok(())
+    }
 }
 
 fn require_volume(dir: &Path) -> Result<()> {
@@ -185,7 +273,12 @@ fn publish_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn extract(archive: &Path, into: &Path) -> Result<()> {
+    extract_with_metadata(archive, into, ExtractionMetadata::AppleDouble)
+}
+
+fn extract_with_metadata(archive: &Path, into: &Path, metadata: ExtractionMetadata) -> Result<()> {
     // Non-root tar otherwise discards saved owner/group IDs even with -p.
     // Match the numeric identities checked by restore verification; if these
     // cannot be restored with current permissions, extraction must fail.
@@ -197,7 +290,7 @@ fn extract(archive: &Path, into: &Path) -> Result<()> {
             "--numeric-owner",
             "--acls",
             "--xattrs",
-            "--mac-metadata",
+            metadata.tar_option(),
             "--fflags",
             "-f",
         ])
@@ -237,14 +330,16 @@ fn compare_bytes(a: &Path, b: &Path, mut size: u64) -> Result<bool> {
 
 type Inode = (u64, u64);
 #[derive(Default)]
-struct Check {
+struct Check<'a> {
     sha: Sha256,
     entries: u64,
     restored_links: HashMap<Inode, Inode>,
     source_links: HashMap<Inode, Inode>,
+    provenance_policy: provenance::Policy,
+    provenance_report: Option<&'a mut provenance::ReportWriter>,
 }
 
-impl Check {
+impl Check<'_> {
     fn visit(
         &mut self,
         path: &Path,
@@ -253,14 +348,31 @@ impl Check {
         top: bool,
     ) -> Result<()> {
         let a = fs::symlink_metadata(path)?;
+        let metadata = metadata::PreservedMetadata::read(path, &a)?;
         self.entries += 1;
         self.stamp(relative, &a, top);
+        metadata.stamp(&mut self.sha);
         let a_kind = a.mode() & libc::S_IFMT as u32;
         if let Some(target) = other {
             let b = fs::symlink_metadata(target)?;
             let fail = |what: &str| format!("{what} mismatch at {}", path.display());
             if a.mode() != b.mode() || a.uid() != b.uid() || a.gid() != b.gid() {
                 return Err(fail("Permissions, file type or ownership").into());
+            }
+            if (a.mtime(), a.mtime_nsec()) != (b.mtime(), b.mtime_nsec()) {
+                return Err(fail("Modification time").into());
+            }
+            if let Some(difference) = metadata
+                .compare(
+                    &metadata::PreservedMetadata::read(target, &b)?,
+                    self.provenance_policy,
+                )
+                .map_err(|field| fail(&field))?
+            {
+                self.provenance_report
+                    .as_mut()
+                    .ok_or("Missing provenance report writer")?
+                    .record(relative, difference)?;
             }
             if a.is_file() {
                 if a.len() != b.len() || !compare_bytes(path, target, a.len())? {
@@ -330,7 +442,22 @@ impl Check {
 }
 
 fn check_group(group: &Group, source: &Path, restored: Option<&Path>) -> Result<(String, u64)> {
-    let mut check = Check::default();
+    check_group_with_provenance(group, source, restored, provenance::Policy::Strict, None)
+}
+
+fn check_group_with_provenance(
+    group: &Group,
+    source: &Path,
+    restored: Option<&Path>,
+    policy: provenance::Policy,
+    report: Option<&mut provenance::ReportWriter>,
+) -> Result<(String, u64)> {
+    let mut check = Check {
+        provenance_policy: policy,
+        provenance_report: report,
+        ..Check::default()
+    };
+    check.sha.update(b"archive-restore-source-metadata-v2\0");
     for member in &group.members {
         let other = restored.map(|r| r.join(member));
         check.visit(&source.join(member), other.as_deref(), member, true)?;
@@ -340,6 +467,7 @@ fn check_group(group: &Group, source: &Path, restored: Option<&Path>) -> Result<
 
 fn make_disposable_tree_removable(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
+    metadata::clear_disposable_flags(path, &meta)?;
     if !meta.is_dir() {
         return Ok(());
     }
@@ -348,9 +476,7 @@ fn make_disposable_tree_removable(path: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            make_disposable_tree_removable(&entry.path())?;
-        }
+        make_disposable_tree_removable(&entry.path())?;
     }
     Ok(())
 }
@@ -433,7 +559,27 @@ fn retire_group(dir: &Path, group: &Group, proof: &Proof) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn verify_all(dir: &Path, plan: &Plan, scratch: &Path) -> Result<()> {
+    verify_all_with_metadata(dir, plan, scratch, ExtractionMetadata::AppleDouble)
+}
+
+fn verify_all_with_metadata(
+    dir: &Path,
+    plan: &Plan,
+    scratch: &Path,
+    metadata: ExtractionMetadata,
+) -> Result<()> {
+    verify_all_with_policy(dir, plan, scratch, metadata, provenance::Policy::Strict)
+}
+
+fn verify_all_with_policy(
+    dir: &Path,
+    plan: &Plan,
+    scratch: &Path,
+    metadata: ExtractionMetadata,
+    provenance_policy: provenance::Policy,
+) -> Result<()> {
     let mut proofs = Vec::new();
     for group in &plan.groups {
         let archive = archive(dir, group);
@@ -443,17 +589,45 @@ fn verify_all(dir: &Path, plan: &Plan, scratch: &Path) -> Result<()> {
         let extracted = Builder::new()
             .prefix(".archive-restore-check-")
             .tempdir_in(scratch)?;
-        let verification = extract(&archive, extracted.path())
-            .and_then(|()| check_group(group, &group.root, Some(extracted.path())));
+        let mut provenance_report = if provenance_policy == provenance::Policy::ReportChangedOrAdded
+        {
+            Some(provenance::ReportWriter::new(dir)?)
+        } else {
+            None
+        };
+        let verification =
+            extract_with_metadata(&archive, extracted.path(), metadata).and_then(|()| {
+                check_group_with_provenance(
+                    group,
+                    &group.root,
+                    Some(extracted.path()),
+                    provenance_policy,
+                    provenance_report.as_mut(),
+                )
+            });
         make_disposable_tree_removable(extracted.path())?;
         extracted.close()?;
         let (source_stamp, entries) = verification?;
+        let report = provenance_report
+            .map(|writer| writer.finish(dir, &group.id))
+            .transpose()?;
         proofs.push(Proof {
             id: group.id.clone(),
             archive_sha256,
             source_stamp,
             entries,
             restored_sample_entries: None,
+            restoration: Some(Restoration {
+                version: if provenance_policy == provenance::Policy::Strict {
+                    1
+                } else {
+                    2
+                },
+                metadata,
+                provenance: (provenance_policy != provenance::Policy::Strict)
+                    .then_some(provenance_policy),
+                provenance_report: report,
+            }),
         });
         println!("{}: {entries} restored entries verified", group.id);
     }
@@ -532,6 +706,12 @@ fn verify_stream_group(
         source_stamp,
         entries,
         restored_sample_entries: Some(restored_sample_entries),
+        restoration: Some(Restoration {
+            version: 1,
+            metadata: ExtractionMetadata::AppleDouble,
+            provenance: None,
+            provenance_report: None,
+        }),
     })
 }
 
@@ -564,9 +744,11 @@ fn retire_all(dir: &Path, plan: &Plan) -> Result<()> {
         return Err("This batch has not been fully verified".into());
     }
     for (group, proof) in plan.groups.iter().zip(&proofs) {
+        proof.require_retirement_contract()?;
         if group.id != proof.id || checksum(&archive(dir, group))? != proof.archive_sha256 {
             return Err(format!("Archive identity check failed for {}", group.id).into());
         }
+        proof.validate_provenance_report(dir)?;
         if check_group(group, &group.root, None)? != (proof.source_stamp.clone(), proof.entries) {
             return Err(format!("Originals changed for {}", group.id).into());
         }
@@ -593,6 +775,8 @@ fn restore_group(dir: &Path, plan: &Plan, id: &str) -> Result<()> {
         .iter()
         .find(|p| p.id == id)
         .ok_or("Group lacks a verified archive")?;
+    let metadata = proof.extraction_metadata()?;
+    proof.validate_provenance_report(dir)?;
     let archive = archive(dir, group);
     if checksum(&archive)? != proof.archive_sha256 {
         return Err("Archive checksum changed".into());
@@ -610,7 +794,7 @@ fn restore_group(dir: &Path, plan: &Plan, id: &str) -> Result<()> {
     let scratch = Builder::new()
         .prefix(".archive-restore-")
         .tempdir_in(&group.root)?;
-    extract(&archive, scratch.path())?;
+    extract_with_metadata(&archive, scratch.path(), metadata)?;
     let mut moved = Vec::new();
     for member in &group.members {
         if let Err(error) = rename_exclusive(&scratch.path().join(member), &group.root.join(member))
@@ -633,7 +817,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    const USAGE: &str = "Usage: archive-restore create|verify|retire|restore|restore-db BATCH [SCRATCH or ID], or verify-stream BATCH REHEARSAL MEMBER...";
+    const USAGE: &str = "Usage: archive-restore create|verify|verify-pax|retire|restore|restore-db BATCH [SCRATCH or ID]; full verify/verify-pax may append --report-provenance; or verify-stream BATCH REHEARSAL MEMBER...";
     let [command, dir, rest @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
@@ -646,9 +830,31 @@ fn main() -> Result<()> {
         return capture_db::restore(dir, id.to_str().ok_or("Invalid database ID")?);
     }
     let plan = read_plan(dir)?;
+    if let (Some(metadata), [scratch]) = (
+        command
+            .to_str()
+            .and_then(ExtractionMetadata::verification_command),
+        rest,
+    ) {
+        return verify_all_with_metadata(dir, &plan, Path::new(scratch), metadata);
+    }
+    if let (Some(metadata), [scratch, flag]) = (
+        command
+            .to_str()
+            .and_then(ExtractionMetadata::verification_command),
+        rest,
+    ) && flag == "--report-provenance"
+    {
+        return verify_all_with_policy(
+            dir,
+            &plan,
+            Path::new(scratch),
+            metadata,
+            provenance::Policy::ReportChangedOrAdded,
+        );
+    }
     match (command.to_str(), rest) {
         (Some("create"), []) => create_all(dir, &plan),
-        (Some("verify"), [scratch]) => verify_all(dir, &plan, Path::new(scratch)),
         (Some("verify-stream"), [restored, samples @ ..]) => {
             let samples: Vec<_> = samples.iter().map(PathBuf::from).collect();
             verify_stream(dir, &plan, Path::new(restored), &samples)

@@ -42,6 +42,65 @@ the production schedule or archive real history. The archive helper's unit tests
 do not replace restore qualification: retain the full extraction/content/
 metadata proofs for each approved batch.
 
+### Archive metadata verification
+
+Full restore verification compares entry paths, file bytes, hard-link topology,
+symlink targets, mode, numeric ownership, nanosecond modification time, all BSD
+file flags, all extended-attribute names and raw-byte digests, and Darwin extended
+ACL text. Metadata reads do not follow symlinks. The source stamp also binds these
+fields; only each top member's change time is omitted so the guarded retirement
+rename can preserve the stamp. Legacy proofs without a restoration contract are
+explicitly refused for retirement: reverify with this helper, or use the archive's
+bundled legacy helper under its original approval. This is a proof-version boundary,
+not evidence that the source changed. Legacy restoration keeps its original
+AppleDouble behavior. Birth/creation time, access time, clone extent
+sharing and kernel change time are not restoration guarantees.
+
+`verify BATCH SCRATCH` retains Apple's AppleDouble extraction. The explicit
+`verify-pax BATCH SCRATCH` instead rehearses supported tar PAX metadata restoration
+with `--acls --xattrs --fflags --no-mac-metadata`. It performs the same **full**
+comparison, never ignores a tar error, and records restoration contract version 1
+and the `pax` extraction mode only on success. `restore` reuses the proof's mode;
+old proofs without a contract keep AppleDouble behavior. Unknown contract versions
+and PAX proofs with only sampled restoration are refused. `verify-stream` cannot
+qualify the PAX mode. No mode automatically retries or relaxes a failed comparison.
+
+This is a qualification option, not a promise that every macOS attribute can be
+recreated. On the qualified macOS host, historical `com.apple.provenance` bytes
+changed during both AppleDouble and PAX extraction. That observation does not
+establish a universal macOS limitation. Strict verification still rejects it.
+
+Full `verify` or `verify-pax` may explicitly append `--report-provenance` to accept
+only changed or added-on-restore values of the exact `com.apple.provenance` name.
+Omitted-on-restore provenance remains a failure. Every other attribute—including
+quarantine, FinderInfo, ResourceFork, other `com.apple.*` names and provenance-like
+prefixes—remains exact, as do ACLs, flags, timestamps and the rest of the contract.
+Original attributes are never written or stripped; no trust or security setting
+changes. Original provenance and its absence remain strictly bound into the source
+stamp, so source drift still refuses retirement.
+
+This opt-in records restoration contract version 2 and policy
+`report-changed-or-added`. Every difference is streamed to a private JSONL report
+with exact relative-path bytes, classified source/restored presence, lengths,
+raw value bytes in hex and SHA-256 digests. The proof pins the report filename,
+length, count and SHA-256; restore and retire check the report before proceeding.
+Keep that report with the archive and proof. A 4-KiB provenance-value limit,
+512-MiB report limit and one-million-record limit refuse verification instead of
+truncating evidence. Sampled `verify-stream` proofs cannot enable this policy,
+and unknown policy fields or contract versions are rejected. The report preserves
+the historical opaque value without claiming that restore recreates its OS identity.
+
+Ordinary xattr reads, including ResourceFork, refuse values larger than 16 MiB rather than
+allocate unbounded buffers; name lists and ACL text are bounded to 1 MiB. Apple's
+archive creation may omit literal user files whose names start with `._`; the full
+entry comparison refuses those archives. These refusals require another preservation
+decision, not original removal. Compact tests exercise resource forks, FinderInfo,
+ACL inheritance, flags, binary xattrs, dangling/read-only links and unchanged
+outside targets; each actual batch still needs its own successful restore proof.
+Disposable-tree cleanup can clear user immutable/append flags without following
+symlinks, but refuses to clear flags on multiply linked entries because another
+link may be outside that tree.
+
 The two application workers remain qualified by their owning VS Code source and
 installed-package hashes. An everyday profile may name a private
 `maintenanceQualification` receipt for a separately qualified maintenance worker.
