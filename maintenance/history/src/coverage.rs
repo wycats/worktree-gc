@@ -55,42 +55,72 @@ fn open_read_only(path: &Path) -> std::result::Result<Connection, rusqlite::Erro
     Ok(db)
 }
 
-fn database(path: &Path) -> Result<Connection> {
-    match open_read_only(path) {
+fn is_wal_mode_header(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut header = [0_u8; 20];
+    if file.read_exact(&mut header).is_err() {
+        return Ok(false);
+    }
+    // SQLite file format: bytes 0..16 are the header string, bytes 18..20 are
+    // write/read format versions (1 = legacy rollback journal, 2 = WAL).
+    Ok(&header[..16] == b"SQLite format 3\0" && header[18] == 2 && header[19] == 2)
+}
+
+fn allow_immutable_closed_wal_fallback(path: &Path, error: &rusqlite::Error) -> Result<bool> {
+    let rusqlite::Error::SqliteFailure(ffi_err, _) = error else {
+        return Ok(false);
+    };
+    if !matches!(ffi_err.code, ErrorCode::CannotOpen | ErrorCode::ReadOnly) {
+        return Ok(false);
+    }
+    if matches!(
+        ffi_err.extended_code,
+        rusqlite::ffi::SQLITE_READONLY_ROLLBACK | rusqlite::ffi::SQLITE_READONLY_RECOVERY
+    ) {
+        return Ok(false);
+    }
+    if optional_metadata(&suffix(path, "-wal"))?.is_some()
+        || optional_metadata(&suffix(path, "-shm"))?.is_some()
+        || optional_metadata(&suffix(path, "-journal"))?.is_some()
+    {
+        return Ok(false);
+    }
+    is_wal_mode_header(path)
+}
+
+fn open_immutable_read_only(path: &Path) -> Result<Connection> {
+    let uri = sqlite_immutable_uri(path)?;
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.busy_timeout(Duration::from_secs(1))?;
+    db.pragma_update(None, "query_only", true)?;
+    let _: i64 = db.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+    Ok(db)
+}
+
+fn database_with_opener(
+    path: &Path,
+    open_ro: impl FnOnce(&Path) -> std::result::Result<Connection, rusqlite::Error>,
+) -> Result<Connection> {
+    match open_ro(path) {
         Ok(db) => Ok(db),
-        Err(error)
-            if matches!(
-                error,
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error {
-                        code: ErrorCode::CannotOpen | ErrorCode::ReadOnly,
-                        ..
-                    },
-                    _
-                )
-            ) =>
-        {
-            // Only fall back to immutable=1 when no WAL or SHM sidecar exists.
-            // A cleanly closed WAL database can otherwise fail SQLITE_OPEN_READ_ONLY
-            // when SQLite refuses to create a -shm file, while an active -wal must
-            // never be bypassed.
-            if optional_metadata(&suffix(path, "-wal"))?.is_some()
-                || optional_metadata(&suffix(path, "-shm"))?.is_some()
-            {
+        Err(error) => {
+            // Only fall back to immutable=1 for a cleanly closed WAL database
+            // (header format 2/2, no -wal/-shm/-journal sidecars, and not a
+            // rollback/WAL recovery refusal).
+            if !allow_immutable_closed_wal_fallback(path, &error)? {
                 return Err(error.into());
             }
-            let uri = sqlite_immutable_uri(path)?;
-            let db = Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-            )?;
-            db.busy_timeout(Duration::from_secs(1))?;
-            db.pragma_update(None, "query_only", true)?;
-            let _: i64 = db.pragma_query_value(None, "schema_version", |row| row.get(0))?;
-            Ok(db)
+            open_immutable_read_only(path)
         }
-        Err(error) => Err(error.into()),
     }
+}
+
+fn database(path: &Path) -> Result<Connection> {
+    database_with_opener(path, open_read_only)
 }
 
 fn allocated(paths: impl IntoIterator<Item = PathBuf>) -> Result<u64> {
@@ -490,9 +520,67 @@ mod tests {
         assert!(optional_metadata(&suffix(&db_path, "-wal"))?.is_none());
         assert!(optional_metadata(&suffix(&db_path, "-shm"))?.is_none());
 
-        // Make parent directory read-only so SQLITE_OPEN_READ_ONLY cannot create -shm.
+        // Deterministic fallback tests (independent of container root DAC-override).
+        let cannot_open = || {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                None,
+            ))
+        };
+        {
+            let db = database_with_opener(&db_path, |_| cannot_open())?;
+            let row: (i64, String) = db.query_row(
+                "SELECT schema_version, store_id FROM history_store_meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(row, (13, "store-closed-wal".to_string()));
+        }
+        // Reject rollback/WAL recovery errors even if no sidecar is present.
+        let rollback_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY_ROLLBACK),
+            None,
+        );
+        assert!(database_with_opener(&db_path, |_| Err(rollback_err)).is_err());
+
+        // Reject existing -wal, -shm, or -journal sidecars unconditionally.
+        for sidecar in ["-wal", "-shm", "-journal"] {
+            let p = suffix(&db_path, sidecar);
+            fs::write(&p, b"sidecar bytes")?;
+            let res = database_with_opener(&db_path, |_| cannot_open());
+            fs::remove_file(&p)?;
+            assert!(
+                res.is_err(),
+                "immutable fallback must not bypass an existing {sidecar} file"
+            );
+        }
+
+        // Reject non-WAL (rollback-journal) databases even with no sidecar file.
+        let legacy_path = store_dir.join("legacy-rollback.sqlite");
+        {
+            let fixture = Connection::open(&legacy_path)?;
+            fixture.pragma_update(None, "journal_mode", "DELETE")?;
+            fixture.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")?;
+            fixture.close().map_err(|(_, err)| err)?;
+        }
+        assert!(
+            database_with_opener(&legacy_path, |_| cannot_open()).is_err(),
+            "immutable fallback must only apply to WAL-mode databases"
+        );
+
+        // Also exercise the real read-only directory path when directory writes
+        // are actually enforced (skip permission-gated assertions under root
+        // DAC-override containers).
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))?;
+        let probe_path = store_dir.join(".ro-probe");
+        let dir_write_blocked = match fs::write(&probe_path, b"") {
+            Ok(()) => {
+                let _ = fs::remove_file(&probe_path);
+                false
+            }
+            Err(_) => true,
+        };
         let direct_err = open_read_only(&db_path).is_err();
         let read_result = (|| -> Result<(i64, String)> {
             let db = database(&db_path)?;
@@ -504,21 +592,13 @@ mod tests {
             Ok(row)
         })();
         fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))?;
-        assert!(
-            direct_err,
-            "plain SQLITE_OPEN_READ_ONLY should fail on WAL DB without -shm in read-only dir"
-        );
+        if dir_write_blocked {
+            assert!(
+                direct_err,
+                "plain SQLITE_OPEN_READ_ONLY should fail on WAL DB without -shm in read-only dir"
+            );
+        }
         assert_eq!(read_result?, (13, "store-closed-wal".to_string()));
-
-        // When a -wal sidecar exists and read-only open fails, never bypass via immutable=1.
-        fs::write(suffix(&db_path, "-wal"), b"active wal bytes")?;
-        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))?;
-        let wal_result = database(&db_path);
-        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))?;
-        assert!(
-            wal_result.is_err(),
-            "immutable fallback must not bypass an existing -wal file"
-        );
         Ok(())
     }
 }
