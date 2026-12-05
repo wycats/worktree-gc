@@ -351,7 +351,12 @@ impl Check<'_> {
         let metadata = metadata::PreservedMetadata::read(path, &a)?;
         self.entries += 1;
         self.stamp(relative, &a, top);
-        metadata.stamp(&mut self.sha);
+        // Renaming a top-level member into retirement quarantine via renamex_np can
+        // mutate both ctime and macOS's kernel-assigned com.apple.provenance xattr.
+        // Restore verification still compares com.apple.provenance on top-level
+        // members via metadata.compare(...); source stamps exclude it on top-level
+        // members only, matching ctime.
+        metadata.stamp(&mut self.sha, !top);
         let a_kind = a.mode() & libc::S_IFMT as u32;
         if let Some(target) = other {
             let b = fs::symlink_metadata(target)?;
@@ -457,7 +462,7 @@ fn check_group_with_provenance(
         provenance_report: report,
         ..Check::default()
     };
-    check.sha.update(b"archive-restore-source-metadata-v2\0");
+    check.sha.update(b"archive-restore-source-metadata-v3\0");
     for member in &group.members {
         let other = restored.map(|r| r.join(member));
         check.visit(&source.join(member), other.as_deref(), member, true)?;
