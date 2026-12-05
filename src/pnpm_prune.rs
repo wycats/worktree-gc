@@ -8,6 +8,7 @@ use std::time::Instant;
 pub enum PnpmStorePruneStatus {
     Pruned,
     SkippedActivePnpm,
+    SkippedIndeterminate,
     SkippedNotInstalled,
     Failed,
 }
@@ -23,17 +24,95 @@ pub struct PnpmStorePruneReport {
     pub error: Option<String>,
 }
 
-fn active_pnpm_process_running() -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PnpmActivityProbe {
+    Idle,
+    Active(String),
+    ProbeFailed(String),
+}
+
+fn token_basename(token: &str) -> &str {
+    token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .trim_matches(|c| matches!(c, '\'' | '"'))
+}
+
+fn command_line_is_pnpm(args: &str) -> bool {
+    let mut tokens = args.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let first_base = token_basename(first);
+    if matches!(first_base, "worktree-gc" | "ps" | "pgrep") {
+        return false;
+    }
+    if matches!(first_base, "pnpm" | "pnpm.cjs" | "pnpm.mjs" | "pnpm.js") {
+        return true;
+    }
+    // Node-hosted, Corepack, or MainThread-named pnpm invocations carry the
+    // pnpm script or binary in their argv tokens (e.g. `node .../pnpm.cjs`,
+    // `corepack pnpm ...`, or `/path/to/pnpm exec ...`).
+    for token in tokens.take(6) {
+        if token.starts_with('-') {
+            continue;
+        }
+        let base = token_basename(token);
+        if matches!(base, "pnpm" | "pnpm.cjs" | "pnpm.mjs" | "pnpm.js") {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_ps_output_for_pnpm(stdout: &str, self_pid: u32) -> PnpmActivityProbe {
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let args = rest.trim_start();
+        if command_line_is_pnpm(args) {
+            return PnpmActivityProbe::Active(format!("pid {pid}: {args}"));
+        }
+    }
+    PnpmActivityProbe::Idle
+}
+
+fn probe_pnpm_activity() -> PnpmActivityProbe {
     #[cfg(unix)]
     {
-        Command::new("pgrep")
-            .args(["-x", "pnpm"])
-            .output()
-            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        match Command::new("ps").args(["-axo", "pid=,args="]).output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                parse_ps_output_for_pnpm(&stdout, std::process::id())
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                PnpmActivityProbe::ProbeFailed(if stderr.is_empty() {
+                    format!("ps exited with status {}", out.status)
+                } else {
+                    format!("ps failed: {stderr}")
+                })
+            }
+            Err(err) => PnpmActivityProbe::ProbeFailed(format!("failed to invoke ps: {err}")),
+        }
     }
     #[cfg(not(unix))]
     {
-        false
+        PnpmActivityProbe::ProbeFailed(
+            "process activity probe is not supported on this platform".to_string(),
+        )
     }
 }
 
@@ -55,7 +134,7 @@ fn summarize_pnpm_output(stdout: &str) -> Option<String> {
 /// cleanup run if `pnpm` is missing, busy, or returns an error.
 pub(crate) fn prune_pnpm_store_if_idle(observation_path: &Path) -> PnpmStorePruneReport {
     prune_pnpm_store_with(
-        active_pnpm_process_running,
+        probe_pnpm_activity,
         || fs4::available_space(observation_path).unwrap_or(0),
         || {
             Command::new("pnpm")
@@ -72,27 +151,41 @@ pub(crate) fn prune_pnpm_store_if_idle(observation_path: &Path) -> PnpmStorePrun
     )
 }
 
-fn prune_pnpm_store_with<FActive, FSpace, FRun>(
-    is_active: FActive,
+fn prune_pnpm_store_with<FProbe, FSpace, FRun>(
+    probe_activity: FProbe,
     mut available_space: FSpace,
     run_prune: FRun,
 ) -> PnpmStorePruneReport
 where
-    FActive: FnOnce() -> bool,
+    FProbe: FnOnce() -> PnpmActivityProbe,
     FSpace: FnMut() -> u64,
     FRun: FnOnce() -> std::io::Result<(bool, String, String)>,
 {
     let started = Instant::now();
-    if is_active() {
-        return PnpmStorePruneReport {
-            status: PnpmStorePruneStatus::SkippedActivePnpm,
-            duration_millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            realized_reclaim_bytes: 0,
-            summary: Some(
-                "skipped pnpm store prune while an active pnpm process is running".to_string(),
-            ),
-            error: None,
-        };
+    match probe_activity() {
+        PnpmActivityProbe::Idle => {}
+        PnpmActivityProbe::Active(_) => {
+            return PnpmStorePruneReport {
+                status: PnpmStorePruneStatus::SkippedActivePnpm,
+                duration_millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                realized_reclaim_bytes: 0,
+                summary: Some(
+                    "skipped pnpm store prune while an active pnpm process is running".to_string(),
+                ),
+                error: None,
+            };
+        }
+        PnpmActivityProbe::ProbeFailed(reason) => {
+            return PnpmStorePruneReport {
+                status: PnpmStorePruneStatus::SkippedIndeterminate,
+                duration_millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                realized_reclaim_bytes: 0,
+                summary: Some(format!(
+                    "skipped pnpm store prune because process activity could not be verified: {reason}"
+                )),
+                error: None,
+            };
+        }
     }
 
     let before = available_space();
@@ -151,7 +244,7 @@ mod tests {
     fn skips_when_pnpm_process_is_active() {
         let called = Cell::new(false);
         let report = prune_pnpm_store_with(
-            || true,
+            || PnpmActivityProbe::Active("pid 42: node /usr/lib/pnpm/dist/pnpm.cjs install".into()),
             || 1000,
             || {
                 called.set(true);
@@ -164,10 +257,57 @@ mod tests {
     }
 
     #[test]
+    fn skips_fail_closed_when_process_probe_fails() {
+        let called = Cell::new(false);
+        let report = prune_pnpm_store_with(
+            || PnpmActivityProbe::ProbeFailed("ps unavailable".into()),
+            || 1000,
+            || {
+                called.set(true);
+                Ok((true, String::new(), String::new()))
+            },
+        );
+        assert!(!called.get());
+        assert_eq!(report.status, PnpmStorePruneStatus::SkippedIndeterminate);
+        assert!(report
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("ps unavailable")));
+    }
+
+    #[test]
+    fn detects_node_hosted_and_corepack_pnpm_while_ignoring_self() {
+        let idle_ps =
+            "  100 /usr/local/bin/worktree-gc cleanup --prune-pnpm-store\n  200 node server.js\n";
+        assert_eq!(
+            parse_ps_output_for_pnpm(idle_ps, 100),
+            PnpmActivityProbe::Idle
+        );
+
+        let node_pnpm = "  100 /usr/local/bin/worktree-gc cleanup\n  205 node /opt/corepack/pnpm/dist/pnpm.cjs install --frozen-lockfile\n";
+        assert!(matches!(
+            parse_ps_output_for_pnpm(node_pnpm, 100),
+            PnpmActivityProbe::Active(s) if s.contains("205")
+        ));
+
+        let corepack_pnpm = "  312 /usr/bin/env corepack pnpm exec vitest\n";
+        assert!(matches!(
+            parse_ps_output_for_pnpm(corepack_pnpm, 100),
+            PnpmActivityProbe::Active(s) if s.contains("312")
+        ));
+
+        let mainthread_pnpm = "  410 /opt/homebrew/bin/pnpm exec node script.js\n";
+        assert!(matches!(
+            parse_ps_output_for_pnpm(mainthread_pnpm, 100),
+            PnpmActivityProbe::Active(s) if s.contains("410")
+        ));
+    }
+
+    #[test]
     fn records_reclaim_and_summary_on_success() {
         let space = Cell::new(100u64);
         let report = prune_pnpm_store_with(
-            || false,
+            || PnpmActivityProbe::Idle,
             || {
                 let current = space.get();
                 space.set(current + 5_000);
@@ -192,7 +332,7 @@ mod tests {
     #[test]
     fn skips_cleanly_when_pnpm_missing() {
         let report = prune_pnpm_store_with(
-            || false,
+            || PnpmActivityProbe::Idle,
             || 100,
             || {
                 Err(std::io::Error::new(

@@ -69,12 +69,68 @@ pub(crate) struct DirtyWorktreeClassification {
     pub real_source_entries: usize,
     pub noise_only_entries: usize,
     pub oversized_untracked: Vec<(String, u64)>,
+    pub divergent_staged_entries: Vec<String>,
+    pub dirty_submodules: Vec<String>,
+    pub non_utf8_paths: Vec<String>,
+    pub newest_non_excluded_mtime_unix: Option<i64>,
     pub entries: Vec<StatusEntry>,
 }
 
 impl DirtyWorktreeClassification {
     pub(crate) fn has_real_source_edits(&self) -> bool {
         self.real_source_entries > 0
+    }
+
+    pub(crate) fn refusal_reason(&self, max_untracked_file_bytes: u64) -> Option<String> {
+        if !self.non_utf8_paths.is_empty() {
+            let sample = self
+                .non_utf8_paths
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "worktree contains non-UTF-8 dirty path(s) that cannot be archived losslessly: {sample}"
+            ));
+        }
+        if !self.divergent_staged_entries.is_empty() {
+            let sample = self
+                .divergent_staged_entries
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "worktree has staged changes that diverge from the working tree (or merge conflicts): {sample}"
+            ));
+        }
+        if !self.dirty_submodules.is_empty() {
+            let sample = self
+                .dirty_submodules
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "worktree contains dirty submodule(s) or nested Git repository whose contents are not archived: {sample}"
+            ));
+        }
+        if !self.oversized_untracked.is_empty() {
+            let sample = self
+                .oversized_untracked
+                .iter()
+                .take(3)
+                .map(|(p, sz)| format!("{p} ({sz} bytes)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "untracked file(s) exceed the {max_untracked_file_bytes}-byte archive limit: {sample}"
+            ));
+        }
+        None
     }
 }
 
@@ -180,10 +236,7 @@ pub(crate) fn is_excluded_snapshot_path(rel: &str) -> bool {
 
 /// Lockfiles, logs, and scratch paths that do not represent unpushed source
 /// edits on a merged PR or already-pushed worktree.
-pub(crate) fn is_noise_path(rel: &str) -> bool {
-    if is_excluded_snapshot_path(rel) {
-        return true;
-    }
+fn is_tracked_noise_path(rel: &str) -> bool {
     let file_name = Path::new(rel)
         .file_name()
         .and_then(|n| n.to_str())
@@ -203,16 +256,92 @@ pub(crate) fn is_noise_path(rel: &str) -> bool {
     file_name.ends_with(".log")
 }
 
+pub(crate) fn is_noise_path(rel: &str) -> bool {
+    is_excluded_snapshot_path(rel) || is_tracked_noise_path(rel)
+}
+
+fn tracked_gitlink_paths(worktree: &Path) -> Result<HashSet<String>> {
+    let raw = run_git_bytes(worktree, ["ls-files", "--stage", "-z"])?;
+    let mut gitlinks = HashSet::new();
+    for entry in raw.split(|&b| b == 0) {
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        if let Some(tab) = entry.iter().position(|&b| b == b'\t') {
+            if let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) {
+                gitlinks.insert(path.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    Ok(gitlinks)
+}
+
+fn entry_matches_gitlink(rel: &str, gitlinks: &HashSet<String>) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    gitlinks.iter().any(|link| {
+        trimmed == link
+            || trimmed
+                .strip_prefix(link.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn entry_is_or_inside_nested_git_repo(worktree: &Path, rel: &str) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    let mut current = worktree.join(trimmed);
+    // Check if the path itself is a directory containing `.git`, or if any
+    // ancestor inside `worktree` is a nested Git repository.
+    loop {
+        if current == worktree {
+            break;
+        }
+        if current.join(".git").symlink_metadata().is_ok() {
+            return true;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+    false
+}
+
+fn status_has_divergent_staged_changes(x: char, y: char) -> bool {
+    // Unmerged conflict states (DD, AU, UD, UA, DU, AA, UU) or entries where
+    // both the index (X) and working tree (Y) differ from each other (MM, MD,
+    // AM, AD, RM, RD, CM, CD). Purely staged changes (y == ' ') match the
+    // working tree (or deletion) so reading the on-disk state preserves them.
+    matches!(x, 'U')
+        || matches!(y, 'U')
+        || (x == 'D' && y == 'D')
+        || (x == 'A' && y == 'A')
+        || (x != ' ' && x != '?' && x != '!' && y != ' ')
+}
+
 pub(crate) fn classify_dirty_worktree(
     worktree: &Path,
     max_untracked_file_bytes: u64,
 ) -> Result<DirtyWorktreeClassification> {
-    let raw = run_git_bytes(worktree, ["status", "--porcelain=v1", "-uall", "-z"])?;
+    let raw = run_git_bytes(
+        worktree,
+        [
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "--ignore-submodules=none",
+            "-z",
+        ],
+    )?;
+    let gitlinks = tracked_gitlink_paths(worktree)?;
     let mut parts = raw.split(|&b| b == 0);
     let mut entries = Vec::new();
     let mut real_source_entries = 0usize;
     let mut noise_only_entries = 0usize;
     let mut oversized_untracked = Vec::new();
+    let mut divergent_staged_entries = Vec::new();
+    let mut dirty_submodules = Vec::new();
+    let mut non_utf8_paths = Vec::new();
+    let mut newest_non_excluded_mtime_unix: Option<i64> = None;
 
     while let Some(part) = parts.next() {
         if part.is_empty() || part.len() < 4 {
@@ -220,31 +349,72 @@ pub(crate) fn classify_dirty_worktree(
         }
         let x = part[0] as char;
         let y = part[1] as char;
-        let rel = String::from_utf8_lossy(&part[3..]).into_owned();
-        let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            parts
-                .next()
-                .filter(|p| !p.is_empty())
-                .map(|p| String::from_utf8_lossy(p).into_owned())
+        let path_bytes = &part[3..];
+        let orig_bytes = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            parts.next().filter(|p| !p.is_empty())
         } else {
             None
         };
 
-        let excluded = is_excluded_snapshot_path(&rel);
-        let noise = is_noise_path(&rel);
+        let Ok(rel_str) = std::str::from_utf8(path_bytes) else {
+            non_utf8_paths.push(String::from_utf8_lossy(path_bytes).into_owned());
+            real_source_entries += 1;
+            continue;
+        };
+        let orig_path = match orig_bytes {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => Some(s.to_string()),
+                Err(_) => {
+                    non_utf8_paths.push(String::from_utf8_lossy(bytes).into_owned());
+                    real_source_entries += 1;
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let rel = rel_str.to_string();
+
+        if status_has_divergent_staged_changes(x, y) {
+            divergent_staged_entries.push(rel.clone());
+        }
+
+        if entry_matches_gitlink(&rel, &gitlinks)
+            || entry_is_or_inside_nested_git_repo(worktree, &rel)
+        {
+            dirty_submodules.push(rel.clone());
+        }
+
+        let untracked = x == '?' && y == '?';
+        // Tracked files under directories like `.next/` or `target/` are real
+        // version-controlled source files and must never be excluded as noise.
+        let excluded = untracked && is_excluded_snapshot_path(&rel);
+        let noise = if untracked {
+            is_noise_path(&rel)
+        } else {
+            is_tracked_noise_path(&rel)
+        };
         if noise {
             noise_only_entries += 1;
         } else {
             real_source_entries += 1;
         }
 
-        // Guard against unexpected large untracked files outside excluded
-        // scratch/cache paths so automated archival neither silently drops
-        // them nor bloats .git/objects.
-        if !excluded && x == '?' && y == '?' {
+        if !excluded {
             let full = worktree.join(&rel);
             if let Ok(meta) = fs::symlink_metadata(&full) {
-                if meta.is_file() && meta.len() > max_untracked_file_bytes {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                        if let Ok(secs) = i64::try_from(dur.as_secs()) {
+                            newest_non_excluded_mtime_unix = Some(
+                                newest_non_excluded_mtime_unix.map_or(secs, |prev| prev.max(secs)),
+                            );
+                        }
+                    }
+                }
+                // Guard against unexpected large untracked files outside excluded
+                // scratch/cache paths so automated archival neither silently drops
+                // them nor bloats .git/objects.
+                if untracked && meta.is_file() && meta.len() > max_untracked_file_bytes {
                     oversized_untracked.push((rel.clone(), meta.len()));
                 }
             }
@@ -263,6 +433,10 @@ pub(crate) fn classify_dirty_worktree(
         real_source_entries,
         noise_only_entries,
         oversized_untracked,
+        divergent_staged_entries,
+        dirty_submodules,
+        non_utf8_paths,
+        newest_non_excluded_mtime_unix,
         entries,
     })
 }
@@ -309,37 +483,60 @@ fn sanitize_slug(worktree: &Path, branch: Option<&str>) -> String {
     }
 }
 
-fn unique_archive_ref(
+/// Atomically creates a new unique archive ref pointing at `commit_sha` using
+/// `git update-ref <ref> <sha> ""` (empty `<oldvalue>` requires the ref not to
+/// exist), so concurrent or back-to-back retirements never overwrite an
+/// existing snapshot ref.
+fn create_unique_archive_ref(
     primary_repo: &Path,
     date_tag: &str,
     slug: &str,
     head: &str,
+    commit_sha: &str,
 ) -> Result<String> {
     let short_head = &head[..head.len().min(8)];
-    let candidates = [
-        format!("{ARCHIVE_REF_PREFIX}{date_tag}/{slug}"),
-        format!("{ARCHIVE_REF_PREFIX}{date_tag}/{slug}-{short_head}"),
-    ];
+    let mut candidates = Vec::with_capacity(1026);
+    candidates.push(format!("{ARCHIVE_REF_PREFIX}{date_tag}/{slug}"));
+    candidates.push(format!(
+        "{ARCHIVE_REF_PREFIX}{date_tag}/{slug}-{short_head}"
+    ));
+    for seq in 2_u32..=1024 {
+        candidates.push(format!(
+            "{ARCHIVE_REF_PREFIX}{date_tag}/{slug}-{short_head}-{seq}"
+        ));
+    }
+
     for candidate in &candidates {
         if run_git_text(primary_repo, ["check-ref-format", candidate]).is_err() {
             continue;
         }
-        let exists = git_cmd(primary_repo)
-            .args(["rev-parse", "--verify", "--quiet", candidate])
-            .output()?
-            .status
-            .success();
-        if !exists {
+        let output = git_cmd(primary_repo)
+            .args(["update-ref", candidate, commit_sha, ""])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to invoke git update-ref in {}",
+                    primary_repo.display()
+                )
+            })?;
+        if output.status.success() {
             return Ok(candidate.clone());
         }
+        // Only retry on ref collision; surface other update-ref failures immediately.
+        let exists = git_cmd(primary_repo)
+            .args(["rev-parse", "--verify", "--quiet", candidate])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if exists {
+            continue;
+        }
+        bail!(
+            "git update-ref failed for {candidate} in {}: {}",
+            primary_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let fallback = format!("{ARCHIVE_REF_PREFIX}{date_tag}/{slug}-{short_head}-{ts}");
-    run_git_text(primary_repo, ["check-ref-format", &fallback])?;
-    Ok(fallback)
+    bail!("exhausted unique archive ref candidates for {ARCHIVE_REF_PREFIX}{date_tag}/{slug}");
 }
 
 struct TempIndexDir {
@@ -400,18 +597,10 @@ pub(crate) fn snapshot_worktree_to_archive_ref(
     now: SystemTime,
 ) -> Result<PreservedWorktreeRecord> {
     let classification = classify_dirty_worktree(worktree, policy.max_untracked_file_bytes)?;
-    if !classification.oversized_untracked.is_empty() {
-        let sample = classification
-            .oversized_untracked
-            .iter()
-            .take(3)
-            .map(|(p, sz)| format!("{p} ({sz} bytes)"))
-            .collect::<Vec<_>>()
-            .join(", ");
+    if let Some(reason) = classification.refusal_reason(policy.max_untracked_file_bytes) {
         bail!(
-            "refusing archive snapshot of {}: untracked file(s) exceed {} bytes: {sample}",
-            worktree.display(),
-            policy.max_untracked_file_bytes
+            "refusing archive snapshot of {}: {reason}",
+            worktree.display()
         );
     }
 
@@ -532,9 +721,8 @@ pub(crate) fn snapshot_worktree_to_archive_ref(
 
     let date_tag = format_utc_yyyymmdd(now);
     let slug = sanitize_slug(worktree, branch);
-    let ref_name = unique_archive_ref(primary_repo, &date_tag, &slug, &head_sha)?;
-
-    run_git_text(primary_repo, ["update-ref", &ref_name, &commit_sha])?;
+    let ref_name =
+        create_unique_archive_ref(primary_repo, &date_tag, &slug, &head_sha, &commit_sha)?;
 
     // Verify the archived commit, tree, and captured paths in primary_repo
     // before allowing the caller to remove the worktree.
@@ -818,6 +1006,203 @@ mod tests {
         .is_err());
         assert!(run_git_text(&repo, ["rev-parse", "--verify", &record.ref_name]).is_ok());
         assert!(run_git_text(&repo, ["rev-parse", "--verify", "refs/archive/manual-keep"]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_divergent_staged_changes_without_losing_index() -> Result<()> {
+        let (_dir, repo, wt) = init_repo_with_worktree()?;
+        // Modify, stage, then revert working copy to HEAD -> produces `MM` entry.
+        fs::write(wt.join("README.md"), "staged only version\n")?;
+        run_git_text(&wt, ["add", "README.md"])?;
+        fs::write(wt.join("README.md"), "hello\n")?;
+
+        let cls = classify_dirty_worktree(&wt, DEFAULT_MAX_UNTRACKED_FILE_BYTES)?;
+        assert_eq!(cls.divergent_staged_entries, vec!["README.md".to_string()]);
+        assert!(cls
+            .refusal_reason(DEFAULT_MAX_UNTRACKED_FILE_BYTES)
+            .is_some_and(|r| r.contains("staged changes")));
+
+        let head = run_git_text(&wt, ["rev-parse", "HEAD"])?.trim().to_string();
+        let err = snapshot_worktree_to_archive_ref(
+            &repo,
+            &wt,
+            Some("feature/test"),
+            &head,
+            "age",
+            true,
+            &WorktreeArchivePolicy::default(),
+            SystemTime::now(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("staged changes"));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_dirty_submodule_rather_than_dropping_uncommitted_files() -> Result<()> {
+        let (dir, repo, _wt) = init_repo_with_worktree()?;
+        let sub_origin = dir.path().join("sub-origin");
+        fs::create_dir_all(&sub_origin)?;
+        run_git_text(&sub_origin, ["init", "-b", "main"])?;
+        run_git_text(&sub_origin, ["config", "user.name", "Test"])?;
+        run_git_text(&sub_origin, ["config", "user.email", "test@example.com"])?;
+        fs::write(sub_origin.join("lib.rs"), "pub fn v1() {}\n")?;
+        run_git_text(&sub_origin, ["add", "."])?;
+        run_git_text(&sub_origin, ["commit", "-m", "sub init"])?;
+
+        run_git_text(
+            &repo,
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &sub_origin.to_string_lossy(),
+                "vendor/sub",
+            ],
+        )?;
+        run_git_text(&repo, ["commit", "-m", "add submodule"])?;
+
+        let wt_sub = dir.path().join("wt-sub");
+        run_git_text(
+            &repo,
+            [
+                "worktree",
+                "add",
+                "-b",
+                "feature/sub",
+                &wt_sub.to_string_lossy(),
+            ],
+        )?;
+        run_git_text(
+            &wt_sub,
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        )?;
+        fs::write(
+            wt_sub.join("vendor/sub/lib.rs"),
+            "pub fn uncommitted() {}\n",
+        )?;
+
+        let cls = classify_dirty_worktree(&wt_sub, DEFAULT_MAX_UNTRACKED_FILE_BYTES)?;
+        assert!(
+            !cls.dirty_submodules.is_empty(),
+            "expected dirty submodule detection"
+        );
+        assert!(cls
+            .refusal_reason(DEFAULT_MAX_UNTRACKED_FILE_BYTES)
+            .is_some_and(|r| r.contains("submodule")));
+
+        let head = run_git_text(&wt_sub, ["rev-parse", "HEAD"])?
+            .trim()
+            .to_string();
+        let err = snapshot_worktree_to_archive_ref(
+            &repo,
+            &wt_sub,
+            Some("feature/sub"),
+            &head,
+            "age",
+            true,
+            &WorktreeArchivePolicy::default(),
+            SystemTime::now(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("submodule"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_non_utf8_filename_instead_of_silently_omitting_it() -> Result<()> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let (_dir, repo, wt) = init_repo_with_worktree()?;
+        let bad_name = OsString::from_vec(b"source-\xff.rs".to_vec());
+        if fs::write(wt.join(&bad_name), "raw bytes\n").is_err() {
+            // APFS rejects invalid UTF-8 filenames at the filesystem layer;
+            // exercise the UTF-8 check cleanly on filesystems that allow them.
+            return Ok(());
+        }
+
+        let cls = classify_dirty_worktree(&wt, DEFAULT_MAX_UNTRACKED_FILE_BYTES)?;
+        assert_eq!(cls.non_utf8_paths.len(), 1);
+        assert!(cls
+            .refusal_reason(DEFAULT_MAX_UNTRACKED_FILE_BYTES)
+            .is_some_and(|r| r.contains("non-UTF-8")));
+
+        let head = run_git_text(&wt, ["rev-parse", "HEAD"])?.trim().to_string();
+        assert!(snapshot_worktree_to_archive_ref(
+            &repo,
+            &wt,
+            Some("feature/test"),
+            &head,
+            "age",
+            true,
+            &WorktreeArchivePolicy::default(),
+            SystemTime::now(),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_archive_refs_never_overwrite_existing_snapshots_in_same_second() -> Result<()> {
+        let (_dir, repo, wt) = init_repo_with_worktree()?;
+        let head = run_git_text(&wt, ["rev-parse", "HEAD"])?.trim().to_string();
+        let now = UNIX_EPOCH + Duration::from_secs(1_796_400_000);
+
+        let mut records = Vec::new();
+        for idx in 1..=4 {
+            fs::write(wt.join("note.rs"), format!("version {idx}\n"))?;
+            let rec = snapshot_worktree_to_archive_ref(
+                &repo,
+                &wt,
+                Some("feature/test"),
+                &head,
+                "age",
+                true,
+                &WorktreeArchivePolicy::default(),
+                now,
+            )?;
+            records.push(rec);
+        }
+
+        let unique_refs: HashSet<&str> = records.iter().map(|r| r.ref_name.as_str()).collect();
+        assert_eq!(unique_refs.len(), 4);
+        for (idx, rec) in records.iter().enumerate() {
+            let content = run_git_text(&repo, ["show", &format!("{}:note.rs", rec.ref_name)])?;
+            assert_eq!(content, format!("version {}\n", idx + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_file_under_generated_dir_remains_real_source_and_nested_untracked_mtime_is_tracked(
+    ) -> Result<()> {
+        let (_dir, _repo, wt) = init_repo_with_worktree()?;
+        fs::create_dir_all(wt.join(".next"))?;
+        fs::write(wt.join(".next/source.js"), "export const a = 1;\n")?;
+        run_git_text(&wt, ["add", "-f", ".next/source.js"])?;
+        run_git_text(&wt, ["commit", "-m", "track .next/source.js"])?;
+        fs::write(wt.join(".next/source.js"), "export const a = 2;\n")?;
+
+        fs::create_dir_all(wt.join("draft"))?;
+        fs::write(wt.join("draft/wip.rs"), "pub fn wip() {}\n")?;
+
+        let cls = classify_dirty_worktree(&wt, DEFAULT_MAX_UNTRACKED_FILE_BYTES)?;
+        assert_eq!(cls.real_source_entries, 2);
+        assert!(cls.newest_non_excluded_mtime_unix.is_some());
+        assert!(cls
+            .entries
+            .iter()
+            .any(|e| e.path == ".next/source.js" && !e.excluded_from_snapshot && !e.is_noise));
         Ok(())
     }
 }
