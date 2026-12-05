@@ -136,10 +136,19 @@ impl PreservedMetadata {
         })
     }
 
-    pub(crate) fn stamp(&self, sha: &mut Sha256) {
+    pub(crate) fn stamp(&self, sha: &mut Sha256, include_provenance: bool) {
         sha.update(self.flags.to_le_bytes());
-        sha.update((self.attributes.len() as u64).to_le_bytes());
-        for attribute in &self.attributes {
+        let count = self
+            .attributes
+            .iter()
+            .filter(|attribute| include_provenance || attribute.name != provenance::ATTRIBUTE)
+            .count();
+        sha.update((count as u64).to_le_bytes());
+        for attribute in self
+            .attributes
+            .iter()
+            .filter(|attribute| include_provenance || attribute.name != provenance::ATTRIBUTE)
+        {
             stamp_bytes(sha, &attribute.name);
             sha.update(attribute.size.to_le_bytes());
             sha.update(attribute.sha256);
@@ -404,7 +413,7 @@ mod tests {
         let absent = fixture_attributes(&[]);
         let stamp = |m: &PreservedMetadata| {
             let mut sha = Sha256::new();
-            m.stamp(&mut sha);
+            m.stamp(&mut sha, true);
             sha.finalize()
         };
         assert!(
@@ -481,5 +490,50 @@ mod tests {
         assert_eq!(value.size, 11);
         assert_eq!(value.sha256, <[u8; 32]>::from(Sha256::digest(bytes)));
         Ok(())
+    }
+
+    fn test_metadata_with_provenance(
+        ordinary_value: &[u8],
+        provenance_value: Option<&[u8]>,
+    ) -> PreservedMetadata {
+        let mut attributes = vec![Attribute {
+            name: b"test.archive.ordinary".to_vec(),
+            size: ordinary_value.len() as u64,
+            sha256: Sha256::digest(ordinary_value).into(),
+            provenance_bytes: None,
+        }];
+        if let Some(value) = provenance_value {
+            attributes.push(Attribute {
+                name: provenance::ATTRIBUTE.to_vec(),
+                size: value.len() as u64,
+                sha256: Sha256::digest(value).into(),
+                provenance_bytes: Some(value.to_vec()),
+            });
+        }
+        attributes.sort_by(|a, b| a.name.cmp(&b.name));
+        PreservedMetadata {
+            flags: 0,
+            attributes,
+            acl: None,
+        }
+    }
+
+    #[test]
+    fn top_level_stamp_ignores_provenance_mutation_while_descendant_and_ordinary_xattrs_still_bind()
+    {
+        let before = test_metadata_with_provenance(b"bound", Some(b"\x01\x02old"));
+        let renamed = test_metadata_with_provenance(b"bound", Some(b"\x01\x02new"));
+        let altered = test_metadata_with_provenance(b"changed", Some(b"\x01\x02old"));
+
+        let digest = |meta: &PreservedMetadata, include_provenance: bool| {
+            let mut sha = Sha256::new();
+            meta.stamp(&mut sha, include_provenance);
+            sha.finalize()
+        };
+
+        assert_eq!(digest(&before, false), digest(&renamed, false));
+        assert_ne!(digest(&before, true), digest(&renamed, true));
+        assert_ne!(digest(&before, false), digest(&altered, false));
+        assert_ne!(digest(&before, true), digest(&altered, true));
     }
 }

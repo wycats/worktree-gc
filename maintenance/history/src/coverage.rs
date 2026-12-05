@@ -1,6 +1,6 @@
 use super::{GIB, Result, load, number, optional_metadata, suffix, truncate};
 use crate::deployment::settings;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
@@ -27,11 +27,70 @@ fn profiles() -> impl Iterator<Item = (&'static str, PathBuf, ProfileType)> {
     })
 }
 
-fn database(path: &Path) -> Result<Connection> {
+fn sqlite_immutable_uri(path: &Path) -> Result<String> {
+    let raw = path
+        .to_str()
+        .ok_or("SQLite path contains non-UTF-8 bytes")?;
+    let mut encoded = String::with_capacity(raw.len() + 24);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    Ok(encoded)
+}
+
+fn open_read_only(path: &Path) -> std::result::Result<Connection, rusqlite::Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(1))?;
     db.pragma_update(None, "query_only", true)?;
+    // Probe page 1 immediately so WAL-mode databases that cannot create a -shm
+    // index under SQLITE_OPEN_READ_ONLY surface CannotOpen here.
+    let _: i64 = db.pragma_query_value(None, "schema_version", |row| row.get(0))?;
     Ok(db)
+}
+
+fn database(path: &Path) -> Result<Connection> {
+    match open_read_only(path) {
+        Ok(db) => Ok(db),
+        Err(error)
+            if matches!(
+                error,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: ErrorCode::CannotOpen | ErrorCode::ReadOnly,
+                        ..
+                    },
+                    _
+                )
+            ) =>
+        {
+            // Only fall back to immutable=1 when no WAL or SHM sidecar exists.
+            // A cleanly closed WAL database can otherwise fail SQLITE_OPEN_READ_ONLY
+            // when SQLite refuses to create a -shm file, while an active -wal must
+            // never be bypassed.
+            if optional_metadata(&suffix(path, "-wal"))?.is_some()
+                || optional_metadata(&suffix(path, "-shm"))?.is_some()
+            {
+                return Err(error.into());
+            }
+            let uri = sqlite_immutable_uri(path)?;
+            let db = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            db.busy_timeout(Duration::from_secs(1))?;
+            db.pragma_update(None, "query_only", true)?;
+            let _: i64 = db.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+            Ok(db)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn allocated(paths: impl IntoIterator<Item = PathBuf>) -> Result<u64> {
@@ -404,6 +463,62 @@ mod tests {
         );
         assert_eq!(item["baselineBytes"], GIB);
         assert_eq!(item["consecutiveAttentionCycles"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanly_closed_wal_database_opens_via_immutable_fallback_only_without_sidecars() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store_dir = dir.path().join("profile #1?v=2");
+        fs::create_dir_all(&store_dir)?;
+        let db_path = store_dir.join("history.sqlite");
+        {
+            let fixture = Connection::open(&db_path)?;
+            fixture.pragma_update(None, "journal_mode", "WAL")?;
+            fixture.execute_batch(
+                "CREATE TABLE history_store_meta (schema_version INTEGER, store_id TEXT, schema_fingerprint TEXT);
+                 INSERT INTO history_store_meta VALUES (13, 'store-closed-wal', 'fp');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+            fixture.close().map_err(|(_, err)| err)?;
+        }
+        // Remove any lingering empty -wal/-shm if the SQLite build persisted them
+        // after clean close; header bytes 18..20 remain 2 (WAL format).
+        let _ = fs::remove_file(suffix(&db_path, "-wal"));
+        let _ = fs::remove_file(suffix(&db_path, "-shm"));
+        assert!(optional_metadata(&suffix(&db_path, "-wal"))?.is_none());
+        assert!(optional_metadata(&suffix(&db_path, "-shm"))?.is_none());
+
+        // Make parent directory read-only so SQLITE_OPEN_READ_ONLY cannot create -shm.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))?;
+        let direct_err = open_read_only(&db_path).is_err();
+        let read_result = (|| -> Result<(i64, String)> {
+            let db = database(&db_path)?;
+            let row: (i64, String) = db.query_row(
+                "SELECT schema_version, store_id FROM history_store_meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(row)
+        })();
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))?;
+        assert!(
+            direct_err,
+            "plain SQLITE_OPEN_READ_ONLY should fail on WAL DB without -shm in read-only dir"
+        );
+        assert_eq!(read_result?, (13, "store-closed-wal".to_string()));
+
+        // When a -wal sidecar exists and read-only open fails, never bypass via immutable=1.
+        fs::write(suffix(&db_path, "-wal"), b"active wal bytes")?;
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))?;
+        let wal_result = database(&db_path);
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))?;
+        assert!(
+            wal_result.is_err(),
+            "immutable fallback must not bypass an existing -wal file"
+        );
         Ok(())
     }
 }
