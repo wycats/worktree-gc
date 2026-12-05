@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use worktree_gc::{MacosOwnershipBackend, OwnershipPolicy};
+use worktree_gc::{
+    MacosOwnershipBackend, OwnershipPolicy, DEFAULT_ARCHIVE_REF_RETENTION_DAYS,
+    DEFAULT_MAX_UNTRACKED_FILE_BYTES,
+};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -54,6 +57,16 @@ pub(crate) struct CleanupConfig {
     pub cargo_lock_timeout_minutes: u64,
     pub cargo_sweep_max_size: Option<String>,
     pub pull_requests: PullRequestConfig,
+    pub worktree_archive: WorktreeArchiveConfig,
+    pub prune_pnpm_store: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WorktreeArchiveConfig {
+    pub enabled: bool,
+    pub retention_days: u64,
+    pub max_untracked_file_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -117,6 +130,18 @@ impl Default for CleanupConfig {
             cargo_lock_timeout_minutes: 30,
             cargo_sweep_max_size: None,
             pull_requests: PullRequestConfig::default(),
+            worktree_archive: WorktreeArchiveConfig::default(),
+            prune_pnpm_store: false,
+        }
+    }
+}
+
+impl Default for WorktreeArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: DEFAULT_ARCHIVE_REF_RETENTION_DAYS,
+            max_untracked_file_bytes: DEFAULT_MAX_UNTRACKED_FILE_BYTES,
         }
     }
 }
@@ -239,10 +264,16 @@ delete_generated = [".next", ".turbo", "target", "node_modules", "node_modules.p
 generated_windows = { ".next" = 7, ".turbo" = 8, target = 9, node_modules = 10 }
 cargo_lock_timeout_minutes = 45
 cargo_sweep_max_size = "50GB"
+prune_pnpm_store = true
 
 [cleanup.pull_requests]
 provider = "github"
 merged_grace_days = 1
+
+[cleanup.worktree_archive]
+enabled = true
+retention_days = 30
+max_untracked_file_bytes = 5242880
 
 [ownership]
 macos_backend = "privileged_helper"
@@ -284,6 +315,13 @@ retention_days = 120
             Some(PullRequestProvider::Github)
         );
         assert_eq!(config.cleanup.pull_requests.merged_grace_days, 1);
+        assert!(config.cleanup.prune_pnpm_store);
+        assert!(config.cleanup.worktree_archive.enabled);
+        assert_eq!(config.cleanup.worktree_archive.retention_days, 30);
+        assert_eq!(
+            config.cleanup.worktree_archive.max_untracked_file_bytes,
+            5_242_880
+        );
         assert_eq!(
             config.ownership.macos_backend,
             MacosOwnershipBackend::PrivilegedHelper
