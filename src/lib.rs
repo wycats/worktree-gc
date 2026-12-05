@@ -3963,16 +3963,16 @@ fn current_prunable_worktree_paths(repo: &Path) -> Result<Vec<PathBuf>> {
 
 pub fn discover_repositories(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let roots = canonicalize_roots(roots)?;
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
 
     for root in roots {
         if root.join(".git").exists() {
-            candidates.push(root);
+            candidates.push((root, true));
             continue;
         }
 
         if let Some(discovered) = discover_repositories_with_ripgrep(&root)? {
-            candidates.extend(discovered);
+            candidates.extend(discovered.into_iter().map(|path| (path, false)));
             continue;
         }
 
@@ -3992,28 +3992,33 @@ pub fn discover_repositories(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 continue;
             }
             if entry.path().join(".git").exists() {
-                candidates.push(entry.path().to_path_buf());
+                candidates.push((entry.path().to_path_buf(), false));
                 walker.skip_current_dir();
             }
         }
     }
 
     let mut hinted_repositories = BTreeMap::new();
-    for candidate in candidates {
+    for (candidate, explicit) in candidates {
         let key = git_common_dir_hint(&candidate).unwrap_or_else(|| candidate.clone());
-        hinted_repositories.entry(key).or_insert(candidate);
+        hinted_repositories
+            .entry(key)
+            .and_modify(|(_, existing_explicit): &mut (PathBuf, bool)| {
+                *existing_explicit |= explicit;
+            })
+            .or_insert((candidate, explicit));
     }
 
     let mut repositories = BTreeMap::new();
-    for candidate in hinted_repositories.into_values() {
+    for (candidate, explicit) in hinted_repositories.into_values() {
         let common_dir = match git_output(
             &candidate,
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         ) {
             Ok(common_dir) => common_dir,
-            Err(error) if is_dangling_git_pointer(&candidate) => {
+            Err(error) if !explicit && is_invalid_git_candidate(&candidate, &error) => {
                 eprintln!(
-                    "warning: skipping orphaned worktree with dangling .git pointer {}: {error:#}",
+                    "warning: skipping non-repository .git entry at {}: {error:#}",
                     candidate.display()
                 );
                 continue;
@@ -4048,6 +4053,18 @@ pub fn discover_repositories(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut repositories = repositories.into_values().collect::<Vec<_>>();
     repositories.sort();
     Ok(repositories)
+}
+
+fn is_invalid_git_candidate(worktree: &Path, error: &anyhow::Error) -> bool {
+    if is_dangling_git_pointer(worktree) {
+        return true;
+    }
+    let message = format!("{error:#}");
+    if !message.contains("not a git repository") {
+        return false;
+    }
+    let dot_git = worktree.join(".git");
+    dot_git.is_dir() && (!dot_git.join("objects").is_dir() || !dot_git.join("HEAD").is_file())
 }
 
 fn is_dangling_git_pointer(worktree: &Path) -> bool {
@@ -17241,6 +17258,10 @@ mod tests {
                 repo.join(".git/worktrees/already-pruned").display()
             ),
         )?;
+
+        let stub = temp.path().join("stub-readback");
+        fs::create_dir_all(stub.join(".git"))?;
+        fs::write(stub.join(".git/HEAD"), "ref: refs/heads/main\n")?;
 
         let discovered = discover_repositories(&[temp.path().to_path_buf()])?;
         assert_eq!(discovered, vec![fs::canonicalize(&repo)?]);
