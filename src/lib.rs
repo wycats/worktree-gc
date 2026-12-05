@@ -4006,10 +4006,20 @@ pub fn discover_repositories(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
     let mut repositories = BTreeMap::new();
     for candidate in hinted_repositories.into_values() {
-        let common_dir = git_output(
+        let common_dir = match git_output(
             &candidate,
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
+        ) {
+            Ok(common_dir) => common_dir,
+            Err(error) if is_dangling_git_pointer(&candidate) => {
+                eprintln!(
+                    "warning: skipping orphaned worktree with dangling .git pointer {}: {error:#}",
+                    candidate.display()
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let common_dir = fs::canonicalize(common_dir.trim()).with_context(|| {
             format!(
                 "failed to resolve Git common directory for {}",
@@ -4038,6 +4048,21 @@ pub fn discover_repositories(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut repositories = repositories.into_values().collect::<Vec<_>>();
     repositories.sort();
     Ok(repositories)
+}
+
+fn is_dangling_git_pointer(worktree: &Path) -> bool {
+    let dot_git = worktree.join(".git");
+    if !dot_git.is_file() {
+        return false;
+    }
+    let Ok(contents) = fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(git_dir) = contents.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let target = resolve_relative(worktree, Path::new(git_dir.trim()));
+    !target.exists()
 }
 
 fn git_common_dir_hint(worktree: &Path) -> Option<PathBuf> {
@@ -17201,6 +17226,24 @@ mod tests {
         assert_eq!(refusals.len(), 1);
         assert!(refusals[0].reason.contains("source status changed"));
         assert!(wt_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discover_repositories_skips_orphaned_worktrees_with_dangling_git_pointers() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let orphan = temp.path().join("orphaned-worktree");
+        fs::create_dir_all(&orphan)?;
+        fs::write(
+            orphan.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                repo.join(".git/worktrees/already-pruned").display()
+            ),
+        )?;
+
+        let discovered = discover_repositories(&[temp.path().to_path_buf()])?;
+        assert_eq!(discovered, vec![fs::canonicalize(&repo)?]);
         Ok(())
     }
 }
