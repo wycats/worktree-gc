@@ -14,12 +14,13 @@ use worktree_gc::{
     print_root_triage, print_triage, remove_protection, renew_protection, triage, triage_roots,
     CleanupOptions, CodexSessionCollectOptions, FamilyCollectOptions, GatewayStorageOptions,
     GeneratedCollectOptions, GeneratedDirConfig, InventoryOptions, OwnershipPolicy, PressurePolicy,
-    PullRequestPolicy, SweepLimit, SweepStrategy, SweepTool, TriageOptions,
+    PullRequestPolicy, SweepLimit, SweepStrategy, SweepTool, TriageOptions, WorktreeArchivePolicy,
     DEFAULT_CODEX_SESSION_MAX_ENTRIES, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES,
     DEFAULT_GATEWAY_EXACT_MAX_ENTRIES_PER_UNIT, DEFAULT_GENERATED_DAYS,
     DEFAULT_GENERATED_DELETE_NAMES, DEFAULT_GENERATED_DISCOVERY_MAX_ENTRIES,
     DEFAULT_GENERATED_MAX_ENTRIES_PER_ARTIFACT, DEFAULT_GENERATED_OPPORTUNITY_TOP,
-    DEFAULT_PROTECTION_TTL_DAYS, DEFAULT_STALE_DAYS, MAX_PROTECTION_TTL_DAYS,
+    DEFAULT_MAX_UNTRACKED_FILE_BYTES, DEFAULT_PROTECTION_TTL_DAYS, DEFAULT_STALE_DAYS,
+    MAX_PROTECTION_TTL_DAYS,
 };
 
 #[derive(Debug, Parser)]
@@ -191,6 +192,21 @@ enum Command {
             help = "Remove clean exact-head GitHub PR worktrees after this many days merged"
         )]
         github_merged_pr_grace_days: Option<u64>,
+
+        #[arg(
+            long,
+            value_name = "DAYS",
+            requires = "check_in_use",
+            value_parser = clap::value_parser!(u64).range(1..),
+            help = "Retire merged-PR and inactive dirty/detached worktrees, preserving genuine unpushed commits or source edits in expiring Git archive refs for DAYS"
+        )]
+        worktree_archive_retention_days: Option<u64>,
+
+        #[arg(
+            long,
+            help = "Run pnpm store prune once after worktree or node_modules deletions when no active pnpm process is running"
+        )]
+        prune_pnpm_store: bool,
 
         #[command(flatten)]
         generated: GeneratedArgs,
@@ -693,6 +709,31 @@ fn scheduled_pull_request_policy(
     }))
 }
 
+fn scheduled_worktree_archive_policy(
+    cleanup: &config::CleanupConfig,
+) -> Result<Option<WorktreeArchivePolicy>> {
+    let config = &cleanup.worktree_archive;
+    if !config.enabled {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        cleanup.check_in_use,
+        "cleanup.worktree_archive requires cleanup.check_in_use = true"
+    );
+    anyhow::ensure!(
+        config.retention_days > 0,
+        "cleanup.worktree_archive.retention_days must be at least 1"
+    );
+    anyhow::ensure!(
+        config.max_untracked_file_bytes > 0,
+        "cleanup.worktree_archive.max_untracked_file_bytes must be at least 1"
+    );
+    Ok(Some(WorktreeArchivePolicy {
+        retention_days: config.retention_days,
+        max_untracked_file_bytes: config.max_untracked_file_bytes,
+    }))
+}
+
 fn scheduled_ownership_policy(
     ownership: &config::OwnershipConfig,
     check_in_use: bool,
@@ -1009,6 +1050,8 @@ fn main() -> Result<()> {
             generated_activity_only,
             check_in_use,
             github_merged_pr_grace_days,
+            worktree_archive_retention_days,
+            prune_pnpm_store,
             generated,
         } => {
             let options = CleanupOptions {
@@ -1023,6 +1066,13 @@ fn main() -> Result<()> {
                 pressure: None,
                 pull_requests: github_merged_pr_grace_days
                     .map(|merged_grace_days| PullRequestPolicy { merged_grace_days }),
+                worktree_archive: worktree_archive_retention_days.map(|retention_days| {
+                    WorktreeArchivePolicy {
+                        retention_days,
+                        max_untracked_file_bytes: DEFAULT_MAX_UNTRACKED_FILE_BYTES,
+                    }
+                }),
+                prune_pnpm_store,
                 now,
             };
             if roots.is_empty() {
@@ -1089,6 +1139,8 @@ fn main() -> Result<()> {
                 defer_lock_timeouts: true,
                 pressure: scheduled_pressure_policy(&scheduled.pressure, &scheduled.cleanup)?,
                 pull_requests: scheduled_pull_request_policy(&scheduled.cleanup)?,
+                worktree_archive: scheduled_worktree_archive_policy(&scheduled.cleanup)?,
+                prune_pnpm_store: scheduled.cleanup.prune_pnpm_store,
                 now,
             };
             let repositories = scheduled_repositories(
@@ -2124,6 +2176,40 @@ merged_grace_days = 1
         cleanup.check_in_use = true;
         cleanup.pull_requests.merged_grace_days = 0;
         assert!(scheduled_pull_request_policy(&cleanup).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_worktree_archive_policy_requires_complete_ownership_and_valid_limits() -> Result<()>
+    {
+        let mut cleanup: config::CleanupConfig = toml::from_str(
+            r#"
+check_in_use = true
+
+[worktree_archive]
+enabled = true
+retention_days = 30
+max_untracked_file_bytes = 5242880
+"#,
+        )?;
+        assert_eq!(
+            scheduled_worktree_archive_policy(&cleanup)?,
+            Some(WorktreeArchivePolicy {
+                retention_days: 30,
+                max_untracked_file_bytes: 5_242_880,
+            })
+        );
+
+        cleanup.check_in_use = false;
+        assert!(scheduled_worktree_archive_policy(&cleanup).is_err());
+        cleanup.check_in_use = true;
+        cleanup.worktree_archive.retention_days = 0;
+        assert!(scheduled_worktree_archive_policy(&cleanup).is_err());
+        cleanup.worktree_archive.retention_days = 30;
+        cleanup.worktree_archive.max_untracked_file_bytes = 0;
+        assert!(scheduled_worktree_archive_policy(&cleanup).is_err());
+        cleanup.worktree_archive.enabled = false;
+        assert_eq!(scheduled_worktree_archive_policy(&cleanup)?, None);
         Ok(())
     }
 

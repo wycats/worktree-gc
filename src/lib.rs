@@ -15,7 +15,9 @@ mod macos_open_handles;
 mod measurement_progress;
 pub mod ownership_helper;
 pub mod ownership_protocol;
+mod pnpm_prune;
 mod protection;
+mod worktree_archive;
 
 use anyhow::{bail, Context, Result};
 use cargo_incremental::{
@@ -83,11 +85,16 @@ pub use inventory::{
 };
 use measurement_progress::CandidateProgress;
 pub use measurement_progress::GeneratedMeasurementProgress;
+pub use pnpm_prune::{PnpmStorePruneReport, PnpmStorePruneStatus};
 pub use protection::{
     active_protections, add_protection, list_protections, protection_for_path,
     protection_registry_path, remove_protection, renew_protection, with_protection_guard,
     with_protection_guard_for_paths, ProtectionGuardOutcome, ProtectionLease, ProtectionMatch,
     DEFAULT_PROTECTION_TTL_DAYS, MAX_PROTECTION_TTL_DAYS,
+};
+pub use worktree_archive::{
+    ArchiveSnapshotKind, PreservedWorktreeRecord, WorktreeArchivePolicy,
+    DEFAULT_ARCHIVE_REF_RETENTION_DAYS, DEFAULT_MAX_UNTRACKED_FILE_BYTES,
 };
 
 pub const DEFAULT_STALE_DAYS: u64 = 30;
@@ -116,8 +123,8 @@ const GENERATED_MTIME_SAMPLE_DEPTH: usize = 6;
 // discovery root. Measure them in one sequential inventory pass with a single
 // global budget so physical-reclaim ranking cannot turn into an unbounded set
 // of concurrent filesystem walks.
-const GENERATED_MEASUREMENT_MAX_ENTRIES: u64 = 2_000_000;
-const GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE: u64 = 250_000;
+const GENERATED_MEASUREMENT_MAX_ENTRIES: u64 = 4_000_000;
+const GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE: u64 = 1_000_000;
 const PRESSURE_EPOCH_MAX_CANDIDATES: usize = 25;
 const PRESSURE_EPOCH_MAX_DURATION: Duration = Duration::from_secs(30);
 #[cfg(unix)]
@@ -147,6 +154,8 @@ pub struct CleanupOptions {
     pub defer_lock_timeouts: bool,
     pub pressure: Option<PressurePolicy>,
     pub pull_requests: Option<PullRequestPolicy>,
+    pub worktree_archive: Option<WorktreeArchivePolicy>,
+    pub prune_pnpm_store: bool,
     pub now: SystemTime,
 }
 
@@ -284,6 +293,18 @@ pub struct ExecutionMetrics {
     pub realized_reclaim_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure_stopped_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub worktree_removals: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_unpushed_work: Vec<PreservedWorktreeRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub expired_archive_refs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pnpm_store_prune: Option<PnpmStorePruneReport>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -326,6 +347,8 @@ pub struct CleanupManifest {
     pub defer_lock_timeouts: bool,
     pub pressure: Option<PressurePolicy>,
     pub pull_requests: Option<PullRequestPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_archive: Option<WorktreeArchivePolicy>,
     pub generated_delete_names: Vec<String>,
     pub generated_report_only_names: Vec<String>,
     pub generated_sweep_paths: Vec<PathBuf>,
@@ -334,6 +357,12 @@ pub struct CleanupManifest {
     pub prune_output: String,
     pub worktrees: Vec<WorktreeDecision>,
     pub generated_dirs: Vec<GeneratedDirDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_unpushed_work: Vec<PreservedWorktreeRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub expired_archive_refs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pnpm_store_prune: Option<PnpmStorePruneReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -408,8 +437,14 @@ pub struct WorktreeDecision {
     pub dirty_count: Option<usize>,
     pub status_sha256: Option<String>,
     pub last_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_unix: Option<i64>,
     pub activity_age_days: Option<u64>,
     pub pull_request: Option<PullRequestEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_before_remove: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_remove_dirty: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -439,6 +474,8 @@ pub struct GeneratedDirDecision {
     pub path: PathBuf,
     pub worktree_path: PathBuf,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_tracked_files: bool,
     pub mtime: Option<String>,
     pub mtime_unix: Option<i64>,
     pub mtime_nanos: Option<u32>,
@@ -911,6 +948,8 @@ pub fn audit(repo: Option<&Path>, generated_days: u64, now: SystemTime) -> Resul
 
 pub fn cleanup(repo: Option<&Path>, options: CleanupOptions) -> Result<CleanupRun> {
     let execute = options.execute;
+    let worktree_archive = options.worktree_archive.clone();
+    let prune_pnpm_store = options.prune_pnpm_store;
     let protections = active_protections(options.now)?;
     let open_handles = options.check_in_use.then(capture_open_handle_snapshot);
     let mut run =
@@ -920,20 +959,102 @@ pub fn cleanup(repo: Option<&Path>, options: CleanupOptions) -> Result<CleanupRu
         GENERATED_MEASUREMENT_MAX_ENTRIES,
     )?;
     if execute {
-        execute_cleanup_manifest(&run.manifest, ExecutionPass::Routine)?;
-        if run
-            .manifest
-            .pressure
-            .as_ref()
-            .is_some_and(|pressure| pressure.active)
-        {
-            for rank in 0..=4 {
-                execute_cleanup_manifest(&run.manifest, ExecutionPass::PressureGenerated(rank))?;
-            }
-            execute_cleanup_manifest(&run.manifest, ExecutionPass::PressureWorktrees)?;
-        }
+        execute_single_repo_cleanup(&mut run, worktree_archive.as_ref(), prune_pnpm_store, None)?;
     }
     Ok(run)
+}
+
+fn execute_single_repo_cleanup(
+    run: &mut CleanupRun,
+    worktree_archive: Option<&WorktreeArchivePolicy>,
+    prune_pnpm_store: bool,
+    open_handles: Option<&OpenHandleSnapshot>,
+) -> Result<()> {
+    let planned_node_modules = run
+        .manifest
+        .generated_dirs
+        .iter()
+        .filter(|decision| {
+            decision.action == GeneratedDirAction::Delete
+                && decision.name == "node_modules"
+                && decision.path.exists()
+        })
+        .map(|decision| decision.path.clone())
+        .collect::<Vec<_>>();
+    let mut summary = WorktreeExecutionSummary::default();
+    execute_cleanup_manifest_with_snapshot_and_summary(
+        &run.manifest,
+        ExecutionPass::Routine,
+        open_handles,
+        &OwnershipPolicy::default(),
+        Some(&mut summary),
+    )?;
+    if run
+        .manifest
+        .pressure
+        .as_ref()
+        .is_some_and(|pressure| pressure.active)
+    {
+        for rank in 0..=4 {
+            execute_cleanup_manifest_matching_with_snapshot(
+                &run.manifest,
+                ExecutionPass::PressureGenerated(rank),
+                None,
+                open_handles,
+                None,
+                None,
+                &OwnershipPolicy::default(),
+            )?;
+        }
+        execute_cleanup_manifest_with_snapshot_and_summary(
+            &run.manifest,
+            ExecutionPass::PressureWorktrees,
+            open_handles,
+            &OwnershipPolicy::default(),
+            Some(&mut summary),
+        )?;
+    }
+    let mut expired_archive_refs = 0_u64;
+    if let Some(archive_policy) = worktree_archive {
+        match worktree_archive::prune_expired_archive_refs(
+            &run.manifest.repo_root,
+            archive_policy.retention_days,
+            SystemTime::now(),
+        ) {
+            Ok(pruned) => {
+                expired_archive_refs = u64::try_from(pruned).unwrap_or(u64::MAX);
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: failed to prune expired archive refs in {}: {error:#}",
+                    run.manifest.repo_root.display()
+                );
+            }
+        }
+    }
+    let deleted_node_modules = planned_node_modules.iter().any(|path| !path.exists());
+    let pnpm_store_prune =
+        if prune_pnpm_store && (summary.worktree_removals > 0 || deleted_node_modules) {
+            let report = pnpm_prune::prune_pnpm_store_if_idle(&run.manifest.repo_root);
+            if let Some(error) = &report.error {
+                eprintln!("warning: pnpm store prune failed: {error}");
+            }
+            Some(report)
+        } else {
+            None
+        };
+    if !summary.preserved_unpushed_work.is_empty()
+        || expired_archive_refs > 0
+        || pnpm_store_prune.is_some()
+    {
+        run.manifest.preserved_unpushed_work = summary.preserved_unpushed_work;
+        run.manifest.expired_archive_refs = expired_archive_refs;
+        run.manifest.pnpm_store_prune = pnpm_store_prune;
+        let json = serde_json::to_vec_pretty(&run.manifest)?;
+        fs::write(&run.manifest_path, json)
+            .context("failed to update cleanup manifest with archive summary")?;
+    }
+    Ok(())
 }
 
 fn plan_cleanup_with_protections(
@@ -965,6 +1086,20 @@ fn plan_cleanup_with_protections_in_roots(
                 .as_ref()
                 .is_some_and(|policy| policy.merged_grace_days > 0),
             "pull-request merged_grace_days must be at least 1"
+        );
+    }
+    if let Some(archive) = &options.worktree_archive {
+        anyhow::ensure!(
+            options.check_in_use,
+            "worktree archive retirement requires check_in_use = true"
+        );
+        anyhow::ensure!(
+            archive.retention_days > 0,
+            "worktree archive retention_days must be at least 1"
+        );
+        anyhow::ensure!(
+            archive.max_untracked_file_bytes > 0,
+            "worktree archive max_untracked_file_bytes must be at least 1"
         );
     }
     let pull_request_evidence = options
@@ -1001,7 +1136,7 @@ fn plan_cleanup_with_protections_in_roots(
             pressure: options.pressure.as_ref(),
         },
     )?;
-    let mut worktree_decisions = plan_worktree_cleanup_with_pull_requests(
+    let mut worktree_decisions = plan_worktree_cleanup_with_policies(
         &worktrees,
         options.stale_days,
         options.now,
@@ -1011,6 +1146,7 @@ fn plan_cleanup_with_protections_in_roots(
         &pull_request_evidence,
         worktree_ownership_complete,
         &owned_worktrees,
+        options.worktree_archive.as_ref(),
     )?;
     if roots.is_some() {
         for decision in &mut worktree_decisions {
@@ -1034,6 +1170,7 @@ fn plan_cleanup_with_protections_in_roots(
             path: dir.path.clone(),
             worktree_path: dir.worktree_path.clone(),
             name: dir.name.clone(),
+            has_tracked_files: dir.has_tracked_files,
             mtime: dir.mtime.clone(),
             mtime_unix: dir.mtime_unix,
             mtime_nanos: dir.mtime_nanos,
@@ -1073,6 +1210,7 @@ fn plan_cleanup_with_protections_in_roots(
         defer_lock_timeouts: options.defer_lock_timeouts,
         pressure: options.pressure,
         pull_requests: options.pull_requests,
+        worktree_archive: options.worktree_archive,
         generated_delete_names: options.generated_config.delete_names,
         generated_report_only_names: options.generated_config.report_only_names,
         generated_sweep_paths: options.generated_config.sweep_paths,
@@ -1081,6 +1219,9 @@ fn plan_cleanup_with_protections_in_roots(
         prune_output,
         worktrees: worktree_decisions,
         generated_dirs: generated_decisions,
+        preserved_unpushed_work: Vec::new(),
+        expired_archive_refs: 0,
+        pnpm_store_prune: None,
     };
 
     report_uncoordinated_targets(&mut manifest)?;
@@ -1487,18 +1628,52 @@ fn reconcile_structural_cleanup_authority(manifest: &mut CleanupManifest) {
         })
         .map(|decision| decision.path.clone())
         .collect::<Vec<_>>();
+    let safety_retained_generated_paths = manifest
+        .generated_dirs
+        .iter()
+        .filter(|decision| generated_candidate_must_veto_merged_pr_worktree(decision))
+        .map(|decision| decision.path.clone())
+        .collect::<Vec<_>>();
     for decision in &mut manifest.worktrees {
+        let veto_paths = if manifest.worktree_archive.is_some()
+            && decision.removal_trigger == Some(WorktreeRemovalTrigger::MergedPullRequest)
+        {
+            &safety_retained_generated_paths
+        } else {
+            &retained_generated_paths
+        };
         if decision.action == WorktreeAction::Remove
-            && retained_generated_paths
+            && veto_paths
                 .iter()
                 .any(|path| path.starts_with(&decision.path))
         {
             decision.action = WorktreeAction::Keep;
             decision.removal_trigger = None;
+            decision.archive_before_remove = false;
+            decision.force_remove_dirty = false;
             decision.reason =
                 "worktree contains a generated candidate that must be retained".to_string();
         }
     }
+}
+
+fn generated_candidate_must_veto_merged_pr_worktree(decision: &GeneratedDirDecision) -> bool {
+    if !matches!(
+        decision.action,
+        GeneratedDirAction::Skip | GeneratedDirAction::Sweep
+    ) {
+        return false;
+    }
+    decision.protection.is_some()
+        || decision.in_use
+        || decision.worktree_in_use
+        || !decision.ownership_evidence_complete
+        || decision.has_tracked_files
+        || decision
+            .sweeps
+            .iter()
+            .any(SweepDecision::has_refused_candidate)
+        || decision.reason.contains("tracked files")
 }
 
 fn generated_measurement_has_execution_authority(measurement: &GeneratedDirMeasurement) -> bool {
@@ -2072,6 +2247,7 @@ fn cleanup_repositories_with_progress(
     }
 
     if options.execute {
+        let mut deleted_node_modules = false;
         for index in 0..manifest.repositories.len() {
             if !repository_has_routine_actions(&manifest.repositories[index]) {
                 continue;
@@ -2115,7 +2291,13 @@ fn cleanup_repositories_with_progress(
                         && decision.cleanup_class == CleanupClass::Routine
                         && decision.path.exists()
                 })
-                .map(|decision| (decision.worktree_path.clone(), decision.path.clone()))
+                .map(|decision| {
+                    (
+                        decision.worktree_path.clone(),
+                        decision.path.clone(),
+                        decision.name.clone(),
+                    )
+                })
                 .collect::<Vec<_>>();
             let pressure_sweep_paths = manifest.repositories[index]
                 .manifest
@@ -2163,11 +2345,13 @@ fn cleanup_repositories_with_progress(
                 continue;
             }
             let execution_started = Instant::now();
-            let refusals = execute_cleanup_manifest_with_snapshot(
+            let mut worktree_summary = WorktreeExecutionSummary::default();
+            let refusals = execute_cleanup_manifest_with_snapshot_and_summary(
                 &manifest.repositories[index].manifest,
                 ExecutionPass::Routine,
                 execution_open_handles,
                 ownership.policy,
+                Some(&mut worktree_summary),
             )?;
             refresh_generated_candidates_after_sweeps(
                 &mut manifest.repositories[index],
@@ -2176,8 +2360,8 @@ fn cleanup_repositories_with_progress(
             let available_after = observe_free_space(&routine_observation_paths)?;
             for worktree in routine_generated_paths
                 .iter()
-                .filter(|(_, path)| !path.exists())
-                .map(|(worktree, _)| worktree)
+                .filter(|(_, path, _)| !path.exists())
+                .map(|(worktree, _, _)| worktree)
                 .collect::<HashSet<_>>()
             {
                 if worktree.exists() {
@@ -2186,6 +2370,12 @@ fn cleanup_repositories_with_progress(
                         worktree,
                     )?;
                 }
+            }
+            if routine_generated_paths
+                .iter()
+                .any(|(_, path, name)| name == "node_modules" && !path.exists())
+            {
+                deleted_node_modules = true;
             }
             let metrics = execution_metrics
                 .as_mut()
@@ -2197,11 +2387,17 @@ fn cleanup_repositories_with_progress(
                 u64::try_from(
                     routine_generated_paths
                         .iter()
-                        .filter(|(_, path)| !path.exists())
+                        .filter(|(_, path, _)| !path.exists())
                         .count(),
                 )
                 .unwrap_or(u64::MAX),
             );
+            metrics.worktree_removals = metrics
+                .worktree_removals
+                .saturating_add(worktree_summary.worktree_removals);
+            metrics
+                .preserved_unpushed_work
+                .extend(worktree_summary.preserved_unpushed_work);
             metrics.realized_reclaim_bytes = metrics
                 .realized_reclaim_bytes
                 .saturating_add(realized_reclaim(&available_before, &available_after));
@@ -2487,6 +2683,9 @@ fn cleanup_repositories_with_progress(
                         }
                         let refusals = execution_result?;
                         if existed_before && !path.exists() {
+                            if decision.name == "node_modules" {
+                                deleted_node_modules = true;
+                            }
                             let metrics = execution_metrics
                                 .as_mut()
                                 .context("execute mode has no execution metrics")?;
@@ -2613,6 +2812,55 @@ fn cleanup_repositories_with_progress(
                         .context("execute mode has no execution metrics")?,
                 )?;
             }
+        }
+        if let Some(archive_policy) = &options.worktree_archive {
+            let mut pruned_repos = HashSet::new();
+            let mut expired_total = 0_u64;
+            for repository in &manifest.repositories {
+                let repo_root = &repository.manifest.repo_root;
+                if !pruned_repos.insert(repo_root.clone()) {
+                    continue;
+                }
+                match worktree_archive::prune_expired_archive_refs(
+                    repo_root,
+                    archive_policy.retention_days,
+                    SystemTime::now(),
+                ) {
+                    Ok(pruned) => {
+                        expired_total =
+                            expired_total.saturating_add(u64::try_from(pruned).unwrap_or(u64::MAX));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "warning: failed to prune expired archive refs in {}: {error:#}",
+                            repo_root.display()
+                        );
+                    }
+                }
+            }
+            let metrics = execution_metrics
+                .as_mut()
+                .context("execute mode has no execution metrics")?;
+            metrics.expired_archive_refs =
+                metrics.expired_archive_refs.saturating_add(expired_total);
+        }
+        let worktrees_removed_any = execution_metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.worktree_removals > 0);
+        if options.prune_pnpm_store && (worktrees_removed_any || deleted_node_modules) {
+            let observation_path = manifest
+                .roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("."));
+            let report = pnpm_prune::prune_pnpm_store_if_idle(&observation_path);
+            let metrics = execution_metrics
+                .as_mut()
+                .context("execute mode has no execution metrics")?;
+            metrics.realized_reclaim_bytes = metrics
+                .realized_reclaim_bytes
+                .saturating_add(report.realized_reclaim_bytes);
+            metrics.pnpm_store_prune = Some(report);
         }
         let final_paths = manifest
             .pressure
@@ -2861,7 +3109,8 @@ fn refresh_and_execute_repository(
         write_manifest(&refreshed.manifest.git_common_dir, &refreshed.manifest)?;
     manifest.repositories[index] = refreshed;
     write_root_manifest(manifest)?;
-    let refusals = execute_cleanup_manifest_matching_with_snapshot(
+    let mut worktree_summary = WorktreeExecutionSummary::default();
+    let refusals = execute_cleanup_manifest_matching_with_snapshot_and_summary(
         &manifest.repositories[index].manifest,
         pass,
         None,
@@ -2869,7 +3118,14 @@ fn refresh_and_execute_repository(
         None,
         None,
         ownership,
+        Some(&mut worktree_summary),
     )?;
+    metrics.worktree_removals = metrics
+        .worktree_removals
+        .saturating_add(worktree_summary.worktree_removals);
+    metrics
+        .preserved_unpushed_work
+        .extend(worktree_summary.preserved_unpushed_work);
     metrics.candidate_refusals.extend(refusals);
     Ok(())
 }
@@ -3517,6 +3773,12 @@ impl CandidateExecutionTiming {
 /// when it was declined.
 type ExecutionRefusals = Vec<CandidateExecutionRefusal>;
 
+#[derive(Debug, Default)]
+struct WorktreeExecutionSummary {
+    worktree_removals: u64,
+    preserved_unpushed_work: Vec<PreservedWorktreeRecord>,
+}
+
 /// Report a planned action that execution is declining, and keep the reason
 /// for the run record.
 fn refuse_execution(
@@ -3534,6 +3796,7 @@ fn refuse_execution(
     });
 }
 
+#[cfg(test)]
 fn execute_cleanup_manifest(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
@@ -3541,13 +3804,32 @@ fn execute_cleanup_manifest(
     execute_cleanup_manifest_matching(manifest, pass, None)
 }
 
-fn execute_cleanup_manifest_with_snapshot(
+#[cfg(test)]
+fn execute_cleanup_manifest_with_summary(
+    manifest: &CleanupManifest,
+    pass: ExecutionPass,
+    summary: Option<&mut WorktreeExecutionSummary>,
+) -> Result<ExecutionRefusals> {
+    execute_cleanup_manifest_matching_with_snapshot_and_summary(
+        manifest,
+        pass,
+        None,
+        None,
+        None,
+        None,
+        &OwnershipPolicy::default(),
+        summary,
+    )
+}
+
+fn execute_cleanup_manifest_with_snapshot_and_summary(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
     open_handles: Option<&OpenHandleSnapshot>,
     ownership: &OwnershipPolicy,
+    summary: Option<&mut WorktreeExecutionSummary>,
 ) -> Result<ExecutionRefusals> {
-    execute_cleanup_manifest_matching_with_snapshot(
+    execute_cleanup_manifest_matching_with_snapshot_and_summary(
         manifest,
         pass,
         None,
@@ -3555,9 +3837,11 @@ fn execute_cleanup_manifest_with_snapshot(
         None,
         None,
         ownership,
+        summary,
     )
 }
 
+#[cfg(test)]
 fn execute_cleanup_manifest_matching(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
@@ -3583,6 +3867,29 @@ fn execute_cleanup_manifest_matching_with_snapshot(
     timing: Option<&CandidateExecutionTiming>,
     ownership: &OwnershipPolicy,
 ) -> Result<ExecutionRefusals> {
+    execute_cleanup_manifest_matching_with_snapshot_and_summary(
+        manifest,
+        pass,
+        only_generated_path,
+        open_handles,
+        ownership_deadline,
+        timing,
+        ownership,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_cleanup_manifest_matching_with_snapshot_and_summary(
+    manifest: &CleanupManifest,
+    pass: ExecutionPass,
+    only_generated_path: Option<&Path>,
+    open_handles: Option<&OpenHandleSnapshot>,
+    ownership_deadline: Option<Instant>,
+    timing: Option<&CandidateExecutionTiming>,
+    ownership: &OwnershipPolicy,
+    summary: Option<&mut WorktreeExecutionSummary>,
+) -> Result<ExecutionRefusals> {
     if pass == ExecutionPass::Routine {
         execute_planned_metadata_prune(manifest)?;
     }
@@ -3594,6 +3901,7 @@ fn execute_cleanup_manifest_matching_with_snapshot(
         ownership_deadline,
         timing,
         ownership,
+        summary,
     )
 }
 
@@ -3982,6 +4290,49 @@ pub fn print_cleanup(run: &CleanupRun) {
             .iter()
             .map(|dir| (dir.path.as_path(), dir.sweeps.as_slice())),
     );
+
+    if !run.manifest.preserved_unpushed_work.is_empty() {
+        println!();
+        println!(
+            "preserved unpushed work: {} retired worktree(s) saved in expiring Git archive refs",
+            run.manifest.preserved_unpushed_work.len()
+        );
+        for record in run.manifest.preserved_unpushed_work.iter().take(25) {
+            println!(
+                "- {} ({}, {} file(s)) -> {} | restore: {}",
+                record.worktree.display(),
+                record.branch.as_deref().unwrap_or("detached"),
+                record.captured_files,
+                record.ref_name,
+                record.restore_command
+            );
+        }
+        if run.manifest.preserved_unpushed_work.len() > 25 {
+            println!(
+                "- ... and {} more (see manifest)",
+                run.manifest.preserved_unpushed_work.len() - 25
+            );
+        }
+    }
+    if run.manifest.expired_archive_refs > 0 {
+        println!(
+            "expired archive refs pruned: {}",
+            run.manifest.expired_archive_refs
+        );
+    }
+    if let Some(pnpm) = &run.manifest.pnpm_store_prune {
+        println!(
+            "pnpm store prune: {:?} ({} realized, {} ms){}",
+            pnpm.status,
+            format_bytes(pnpm.realized_reclaim_bytes),
+            pnpm.duration_millis,
+            pnpm.summary
+                .as_deref()
+                .or(pnpm.error.as_deref())
+                .map(|detail| format!(" — {detail}"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 fn print_generated_measurements(generated_dirs: &[GeneratedDirDecision]) {
@@ -4151,6 +4502,47 @@ pub fn print_root_cleanup(run: &RootCleanupRun) {
                     metrics.candidate_refusals.len() - 25
                 );
             }
+        }
+        if !metrics.preserved_unpushed_work.is_empty() {
+            println!(
+                "preserved unpushed work: {} retired worktree(s) saved in expiring Git archive refs",
+                metrics.preserved_unpushed_work.len()
+            );
+            for record in metrics.preserved_unpushed_work.iter().take(25) {
+                println!(
+                    "- {} ({}, {} file(s)) -> {} | restore: {}",
+                    record.worktree.display(),
+                    record.branch.as_deref().unwrap_or("detached"),
+                    record.captured_files,
+                    record.ref_name,
+                    record.restore_command
+                );
+            }
+            if metrics.preserved_unpushed_work.len() > 25 {
+                println!(
+                    "- ... and {} more (see manifest)",
+                    metrics.preserved_unpushed_work.len() - 25
+                );
+            }
+        }
+        if metrics.expired_archive_refs > 0 {
+            println!(
+                "expired archive refs pruned: {}",
+                metrics.expired_archive_refs
+            );
+        }
+        if let Some(pnpm) = &metrics.pnpm_store_prune {
+            println!(
+                "pnpm store prune: {:?} ({} realized, {} ms){}",
+                pnpm.status,
+                format_bytes(pnpm.realized_reclaim_bytes),
+                pnpm.duration_millis,
+                pnpm.summary
+                    .as_deref()
+                    .or(pnpm.error.as_deref())
+                    .map(|detail| format!(" — {detail}"))
+                    .unwrap_or_default()
+            );
         }
     }
     for repository in &run.manifest.repositories {
@@ -6099,6 +6491,33 @@ fn plan_worktree_cleanup_with_pull_requests(
     ownership_evidence_complete: bool,
     owned_worktrees: &HashSet<PathBuf>,
 ) -> Result<Vec<WorktreeDecision>> {
+    plan_worktree_cleanup_with_policies(
+        worktrees,
+        stale_days,
+        now,
+        protections,
+        pressure,
+        pull_request_policy,
+        pull_request_evidence,
+        ownership_evidence_complete,
+        owned_worktrees,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_worktree_cleanup_with_policies(
+    worktrees: &[WorktreeInfo],
+    stale_days: u64,
+    now: SystemTime,
+    protections: &[ProtectionLease],
+    pressure: Option<&PressurePolicy>,
+    pull_request_policy: Option<&PullRequestPolicy>,
+    pull_request_evidence: &BTreeMap<(String, String), PullRequestEvidence>,
+    ownership_evidence_complete: bool,
+    owned_worktrees: &HashSet<PathBuf>,
+    worktree_archive: Option<&WorktreeArchivePolicy>,
+) -> Result<Vec<WorktreeDecision>> {
     worktrees
         .iter()
         .map(|worktree| -> Result<WorktreeDecision> {
@@ -6116,159 +6535,477 @@ fn plan_worktree_cleanup_with_pull_requests(
             let age = worktree
                 .last_commit_unix
                 .and_then(|unix| age_days(now, unix));
+            let mut effective_activity_unix = worktree.activity_unix;
+            let mut inactivity_age = worktree.activity_age_days.or(age);
             let pull_request = pull_request_policy.and_then(|_| {
                 let key = (worktree.branch.clone()?, worktree.head.clone()?);
                 pull_request_evidence.get(&key).cloned()
             });
-            let (action, reason, removal_trigger) = if let Some(lease) = &protection {
-                (
-                    WorktreeAction::Keep,
-                    format!(
-                        "protected by {} until {}: {}",
-                        lease.id,
-                        format_unix_seconds(lease.expires_at_unix),
-                        lease.reason
-                    ),
-                    None,
-                )
-            } else if worktree.prunable.is_some() || !worktree.exists {
-                (
-                    WorktreeAction::PruneMetadata,
-                    worktree
-                        .prunable
-                        .clone()
-                        .unwrap_or_else(|| "worktree path does not exist".to_string()),
-                    None,
-                )
-            } else if worktree.is_current {
-                (
-                    WorktreeAction::Keep,
-                    "current worktree is never removed".to_string(),
-                    None,
-                )
-            } else if worktree.dirty_count.unwrap_or_default() > 0 {
-                (
-                    WorktreeAction::Keep,
-                    "dirty worktree is reserved for a second pass".to_string(),
-                    None,
-                )
-            } else if worktree.detached || worktree.branch.is_none() {
-                (
-                    WorktreeAction::Keep,
-                    "detached worktree is kept to preserve commit reachability".to_string(),
-                    None,
-                )
-            } else if pull_request_policy.is_some() && pull_request.is_none() {
-                (
-                    WorktreeAction::Keep,
-                    "GitHub pull-request evidence is missing for the exact worktree branch and head"
-                        .to_string(),
-                    None,
-                )
-            } else if pull_request
-                .as_ref()
-                .is_some_and(|evidence| !evidence.complete)
-            {
-                (
-                    WorktreeAction::Keep,
-                    format!(
-                        "GitHub pull-request evidence is incomplete: {}",
-                        pull_request
+            let (action, reason, removal_trigger, archive_before_remove, force_remove_dirty) =
+                if let Some(lease) = &protection {
+                    (
+                        WorktreeAction::Keep,
+                        format!(
+                            "protected by {} until {}: {}",
+                            lease.id,
+                            format_unix_seconds(lease.expires_at_unix),
+                            lease.reason
+                        ),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if worktree.prunable.is_some() || !worktree.exists {
+                    (
+                        WorktreeAction::PruneMetadata,
+                        worktree
+                            .prunable
+                            .clone()
+                            .unwrap_or_else(|| "worktree path does not exist".to_string()),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if worktree.is_current {
+                    (
+                        WorktreeAction::Keep,
+                        "current worktree is never removed".to_string(),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if let Some(archive_policy) = worktree_archive {
+                    let dirty_cls = worktree_archive::classify_dirty_worktree(
+                        &worktree.path,
+                        archive_policy.max_untracked_file_bytes,
+                    );
+                    if let Ok(cls) = &dirty_cls {
+                        effective_activity_unix =
+                            max_time(effective_activity_unix, cls.newest_non_excluded_mtime_unix);
+                        inactivity_age = effective_activity_unix
+                            .and_then(|unix| age_days(now, unix))
+                            .or(age);
+                    }
+                    let dirty_count = worktree.dirty_count.unwrap_or_default();
+                    let pr_applies = pull_request_policy.is_some()
+                        && !worktree.detached
+                        && worktree.branch.is_some();
+                    if pr_applies && pull_request.is_none() {
+                        (
+                            WorktreeAction::Keep,
+                            "GitHub pull-request evidence is missing for the exact worktree branch and head"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if pr_applies
+                        && pull_request
                             .as_ref()
-                            .and_then(|evidence| evidence.error.as_deref())
-                            .unwrap_or("owner query did not complete")
-                    ),
-                    None,
-                )
-            } else if pull_request
-                .as_ref()
-                .is_some_and(|evidence| evidence.lifecycle == PullRequestLifecycle::Open)
-            {
-                (
-                    WorktreeAction::Keep,
-                    "exact worktree head has an open GitHub pull request".to_string(),
-                    None,
-                )
-            } else if let Some((record, merged_age_days)) = pull_request
-                .as_ref()
-                .filter(|evidence| evidence.lifecycle == PullRequestLifecycle::Merged)
-                .and_then(|evidence| most_recent_merged_pull_request(evidence, now))
-            {
-                let policy = pull_request_policy.expect("merged PR evidence requires policy");
-                if merged_age_days < policy.merged_grace_days {
+                            .is_some_and(|evidence| !evidence.complete)
+                    {
+                        (
+                            WorktreeAction::Keep,
+                            format!(
+                                "GitHub pull-request evidence is incomplete: {}",
+                                pull_request
+                                    .as_ref()
+                                    .and_then(|evidence| evidence.error.as_deref())
+                                    .unwrap_or("owner query did not complete")
+                            ),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if pr_applies
+                        && pull_request
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.lifecycle == PullRequestLifecycle::Open)
+                    {
+                        (
+                            WorktreeAction::Keep,
+                            "exact worktree head has an open GitHub pull request".to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if let Some((record, merged_age_days)) = pr_applies
+                        .then_some(pull_request.as_ref())
+                        .flatten()
+                        .filter(|evidence| evidence.lifecycle == PullRequestLifecycle::Merged)
+                        .and_then(|evidence| most_recent_merged_pull_request(evidence, now))
+                    {
+                        let policy =
+                            pull_request_policy.expect("merged PR evidence requires policy");
+                        if merged_age_days < policy.merged_grace_days {
+                            (
+                                WorktreeAction::Keep,
+                                format!(
+                                    "GitHub PR #{} merged {} days ago; waiting for the {}-day grace period",
+                                    record.number, merged_age_days, policy.merged_grace_days
+                                ),
+                                None,
+                                false,
+                                false,
+                            )
+                        } else if !ownership_evidence_complete {
+                            (
+                                WorktreeAction::Keep,
+                                "merged-PR cleanup requires complete process ownership evidence"
+                                    .to_string(),
+                                None,
+                                false,
+                                false,
+                            )
+                        } else if owned_worktrees.contains(&worktree.path) {
+                            (
+                                WorktreeAction::Keep,
+                                "merged-PR worktree is currently owned by a running process"
+                                    .to_string(),
+                                None,
+                                false,
+                                false,
+                            )
+                        } else {
+                            match dirty_cls {
+                                Err(error) => (
+                                    WorktreeAction::Keep,
+                                    format!(
+                                        "failed to classify dirty files in merged-PR worktree: {error:#}"
+                                    ),
+                                    None,
+                                    false,
+                                    false,
+                                ),
+                                Ok(cls) => {
+                                    if let Some(refusal) =
+                                        cls.refusal_reason(archive_policy.max_untracked_file_bytes)
+                                    {
+                                        (WorktreeAction::Keep, refusal, None, false, false)
+                                    } else if dirty_count == 0 && cls.total_entries == 0 {
+                                        (
+                                            WorktreeAction::Remove,
+                                            format!(
+                                                "exact head of GitHub PR #{} merged at least {} days ago ({})",
+                                                record.number,
+                                                policy.merged_grace_days,
+                                                record.url
+                                            ),
+                                            Some(WorktreeRemovalTrigger::MergedPullRequest),
+                                            false,
+                                            false,
+                                        )
+                                    } else if cls.has_real_source_edits() {
+                                        (
+                                            WorktreeAction::Remove,
+                                            format!(
+                                                "exact head of GitHub PR #{} merged at least {} days ago ({}); archiving {} post-merge source edit(s) before removal",
+                                                record.number,
+                                                policy.merged_grace_days,
+                                                record.url,
+                                                cls.real_source_entries
+                                            ),
+                                            Some(WorktreeRemovalTrigger::MergedPullRequest),
+                                            true,
+                                            true,
+                                        )
+                                    } else {
+                                        (
+                                            WorktreeAction::Remove,
+                                            format!(
+                                                "exact head of GitHub PR #{} merged at least {} days ago ({}); discarding noise-only local files",
+                                                record.number,
+                                                policy.merged_grace_days,
+                                                record.url
+                                            ),
+                                            Some(WorktreeRemovalTrigger::MergedPullRequest),
+                                            false,
+                                            true,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if pr_applies
+                        && pull_request.as_ref().is_some_and(|evidence| {
+                            evidence.lifecycle == PullRequestLifecycle::Merged
+                        })
+                    {
+                        (
+                            WorktreeAction::Keep,
+                            "merged GitHub PR evidence has no valid non-future merge timestamp"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if inactivity_age.is_some_and(|days| days >= effective_days) {
+                        if !ownership_evidence_complete {
+                            (
+                                WorktreeAction::Keep,
+                                "age-based cleanup requires complete process ownership evidence"
+                                    .to_string(),
+                                None,
+                                false,
+                                false,
+                            )
+                        } else if owned_worktrees.contains(&worktree.path) {
+                            (
+                                WorktreeAction::Keep,
+                                "age-based worktree is currently owned by a running process"
+                                    .to_string(),
+                                None,
+                                false,
+                                false,
+                            )
+                        } else if let Some(head) = worktree.head.as_deref() {
+                            match worktree_archive::head_reachable_from_remote(
+                                &worktree.path,
+                                head,
+                            ) {
+                                Err(error) => (
+                                    WorktreeAction::Keep,
+                                    format!("failed to check remote reachability of HEAD: {error:#}"),
+                                    None,
+                                    false,
+                                    false,
+                                ),
+                                Ok(in_remote) => match dirty_cls {
+                                    Err(error) => (
+                                        WorktreeAction::Keep,
+                                        format!("failed to classify dirty files: {error:#}"),
+                                        None,
+                                        false,
+                                        false,
+                                    ),
+                                    Ok(cls) => {
+                                        let is_dirty = dirty_count > 0 || cls.total_entries > 0;
+                                        if let Some(refusal) = cls
+                                            .refusal_reason(archive_policy.max_untracked_file_bytes)
+                                        {
+                                            (WorktreeAction::Keep, refusal, None, false, false)
+                                        } else if !in_remote || cls.has_real_source_edits() {
+                                            let detail = match (!in_remote, cls.has_real_source_edits())
+                                            {
+                                                (true, true) => format!(
+                                                    "archiving unpushed HEAD and {} source edit(s)",
+                                                    cls.real_source_entries
+                                                ),
+                                                (true, false) => {
+                                                    "archiving unpushed HEAD".to_string()
+                                                }
+                                                (false, true) => format!(
+                                                    "archiving {} source edit(s)",
+                                                    cls.real_source_entries
+                                                ),
+                                                (false, false) => unreachable!(),
+                                            };
+                                            (
+                                                WorktreeAction::Remove,
+                                                format!(
+                                                    "inactive worktree older than {effective_days} days; {detail} before removal"
+                                                ),
+                                                Some(WorktreeRemovalTrigger::Age),
+                                                true,
+                                                is_dirty,
+                                            )
+                                        } else {
+                                            (
+                                                WorktreeAction::Remove,
+                                                if is_dirty {
+                                                    format!(
+                                                        "inactive worktree older than {effective_days} days with pushed HEAD and noise-only local files"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "inactive worktree older than {effective_days} days with pushed HEAD"
+                                                    )
+                                                },
+                                                Some(WorktreeRemovalTrigger::Age),
+                                                false,
+                                                is_dirty,
+                                            )
+                                        }
+                                    }
+                                },
+                            }
+                        } else {
+                            (
+                                WorktreeAction::Keep,
+                                "worktree has no resolved HEAD commit".to_string(),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    } else {
+                        (
+                            WorktreeAction::Keep,
+                            format!("not older than {effective_days} days"),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                } else if worktree.dirty_count.unwrap_or_default() > 0 {
+                    (
+                        WorktreeAction::Keep,
+                        "dirty worktree is reserved for a second pass".to_string(),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if worktree.detached || worktree.branch.is_none() {
+                    (
+                        WorktreeAction::Keep,
+                        "detached worktree is kept to preserve commit reachability".to_string(),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if pull_request_policy.is_some() && pull_request.is_none() {
+                    (
+                        WorktreeAction::Keep,
+                        "GitHub pull-request evidence is missing for the exact worktree branch and head"
+                            .to_string(),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if pull_request
+                    .as_ref()
+                    .is_some_and(|evidence| !evidence.complete)
+                {
                     (
                         WorktreeAction::Keep,
                         format!(
-                            "GitHub PR #{} merged {} days ago; waiting for the {}-day grace period",
-                            record.number, merged_age_days, policy.merged_grace_days
+                            "GitHub pull-request evidence is incomplete: {}",
+                            pull_request
+                                .as_ref()
+                                .and_then(|evidence| evidence.error.as_deref())
+                                .unwrap_or("owner query did not complete")
                         ),
                         None,
+                        false,
+                        false,
                     )
-                } else if !ownership_evidence_complete {
+                } else if pull_request
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.lifecycle == PullRequestLifecycle::Open)
+                {
                     (
                         WorktreeAction::Keep,
-                        "merged-PR cleanup requires complete process ownership evidence"
+                        "exact worktree head has an open GitHub pull request".to_string(),
+                        None,
+                        false,
+                        false,
+                    )
+                } else if let Some((record, merged_age_days)) = pull_request
+                    .as_ref()
+                    .filter(|evidence| evidence.lifecycle == PullRequestLifecycle::Merged)
+                    .and_then(|evidence| most_recent_merged_pull_request(evidence, now))
+                {
+                    let policy = pull_request_policy.expect("merged PR evidence requires policy");
+                    if merged_age_days < policy.merged_grace_days {
+                        (
+                            WorktreeAction::Keep,
+                            format!(
+                                "GitHub PR #{} merged {} days ago; waiting for the {}-day grace period",
+                                record.number, merged_age_days, policy.merged_grace_days
+                            ),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if !ownership_evidence_complete {
+                        (
+                            WorktreeAction::Keep,
+                            "merged-PR cleanup requires complete process ownership evidence"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if owned_worktrees.contains(&worktree.path) {
+                        (
+                            WorktreeAction::Keep,
+                            "merged-PR worktree is currently owned by a running process"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else {
+                        (
+                            WorktreeAction::Remove,
+                            format!(
+                                "exact head of GitHub PR #{} merged at least {} days ago ({})",
+                                record.number, policy.merged_grace_days, record.url
+                            ),
+                            Some(WorktreeRemovalTrigger::MergedPullRequest),
+                            false,
+                            false,
+                        )
+                    }
+                } else if pull_request
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.lifecycle == PullRequestLifecycle::Merged)
+                {
+                    (
+                        WorktreeAction::Keep,
+                        "merged GitHub PR evidence has no valid non-future merge timestamp"
                             .to_string(),
                         None,
+                        false,
+                        false,
                     )
-                } else if owned_worktrees.contains(&worktree.path) {
-                    (
-                        WorktreeAction::Keep,
-                        "merged-PR worktree is currently owned by a running process".to_string(),
-                        None,
-                    )
+                } else if age.is_some_and(|days| days >= effective_days) {
+                    if !ownership_evidence_complete {
+                        (
+                            WorktreeAction::Keep,
+                            "age-based cleanup requires complete process ownership evidence"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else if owned_worktrees.contains(&worktree.path) {
+                        (
+                            WorktreeAction::Keep,
+                            "age-based worktree is currently owned by a running process"
+                                .to_string(),
+                            None,
+                            false,
+                            false,
+                        )
+                    } else {
+                        (
+                            WorktreeAction::Remove,
+                            format!("clean worktree last committed at least {effective_days} days ago"),
+                            Some(WorktreeRemovalTrigger::Age),
+                            false,
+                            false,
+                        )
+                    }
                 } else {
                     (
-                        WorktreeAction::Remove,
-                        format!(
-                            "exact head of GitHub PR #{} merged at least {} days ago ({})",
-                            record.number, policy.merged_grace_days, record.url
-                        ),
-                        Some(WorktreeRemovalTrigger::MergedPullRequest),
-                    )
-                }
-            } else if pull_request
-                .as_ref()
-                .is_some_and(|evidence| evidence.lifecycle == PullRequestLifecycle::Merged)
-            {
-                (
-                    WorktreeAction::Keep,
-                    "merged GitHub PR evidence has no valid non-future merge timestamp".to_string(),
-                    None,
-                )
-            } else if age.is_some_and(|days| days >= effective_days) {
-                if !ownership_evidence_complete {
-                    (
                         WorktreeAction::Keep,
-                        "age-based cleanup requires complete process ownership evidence"
-                            .to_string(),
+                        format!("not older than {effective_days} days"),
                         None,
+                        false,
+                        false,
                     )
-                } else if owned_worktrees.contains(&worktree.path) {
-                    (
-                        WorktreeAction::Keep,
-                        "age-based worktree is currently owned by a running process".to_string(),
-                        None,
-                    )
-                } else {
-                    (
-                        WorktreeAction::Remove,
-                        format!("clean worktree last committed at least {effective_days} days ago"),
-                        Some(WorktreeRemovalTrigger::Age),
-                    )
-                }
+                };
+            let effective_age = if worktree_archive.is_some() {
+                inactivity_age
             } else {
-                (
-                    WorktreeAction::Keep,
-                    format!("not older than {effective_days} days"),
-                    None,
-                )
+                age
             };
             let cleanup_class = if action == WorktreeAction::Remove
                 && removal_trigger == Some(WorktreeRemovalTrigger::Age)
                 && pressure_applies
                 && effective_days < stale_days
-                && age.is_some_and(|days| days < stale_days)
+                && effective_age.is_some_and(|days| days < stale_days)
             {
                 CleanupClass::Pressure
             } else {
@@ -6293,8 +7030,15 @@ fn plan_worktree_cleanup_with_pull_requests(
                 dirty_count: worktree.dirty_count,
                 status_sha256: worktree.status_sha256.clone(),
                 last_commit: worktree.last_commit.clone(),
-                activity_age_days: worktree.activity_age_days,
+                activity_unix: effective_activity_unix,
+                activity_age_days: if worktree_archive.is_some() {
+                    effective_activity_unix.and_then(|unix| age_days(now, unix))
+                } else {
+                    worktree.activity_age_days
+                },
                 pull_request,
+                archive_before_remove,
+                force_remove_dirty,
             })
         })
         .collect()
@@ -6362,6 +7106,7 @@ fn sort_generated_deletions(
 /// fresher than `open_handles`, because they run while a mutation holds its own
 /// locks, must probe with it. Probing with a different backend can refuse work
 /// that the plan's complete evidence allowed.
+#[allow(clippy::too_many_arguments)]
 fn execute_cleanup(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
@@ -6370,6 +7115,7 @@ fn execute_cleanup(
     ownership_deadline: Option<Instant>,
     timing: Option<&CandidateExecutionTiming>,
     ownership: &OwnershipPolicy,
+    summary: Option<&mut WorktreeExecutionSummary>,
 ) -> Result<ExecutionRefusals> {
     let mut refusals = ExecutionRefusals::new();
     let mut worktree_removals = manifest
@@ -6656,7 +7402,7 @@ fn execute_cleanup(
         }
     }
 
-    execute_worktree_removals(
+    execute_worktree_removals_with_summary(
         manifest,
         pass,
         &worktree_removals,
@@ -6664,6 +7410,7 @@ fn execute_cleanup(
         execution_open_handles,
         ownership,
         &mut refusals,
+        summary,
     )?;
 
     Ok(refusals)
@@ -6988,6 +7735,7 @@ pub(crate) fn system_mount_points() -> Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn execute_worktree_removals(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
@@ -6996,6 +7744,29 @@ fn execute_worktree_removals(
     open_handles: Option<&OpenHandleSnapshot>,
     ownership: &OwnershipPolicy,
     refusals: &mut ExecutionRefusals,
+) -> Result<()> {
+    execute_worktree_removals_with_summary(
+        manifest,
+        pass,
+        worktree_removals,
+        satisfied_filesystems,
+        open_handles,
+        ownership,
+        refusals,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_worktree_removals_with_summary(
+    manifest: &CleanupManifest,
+    pass: ExecutionPass,
+    worktree_removals: &[&WorktreeDecision],
+    satisfied_filesystems: &mut HashSet<String>,
+    open_handles: Option<&OpenHandleSnapshot>,
+    ownership: &OwnershipPolicy,
+    refusals: &mut ExecutionRefusals,
+    mut summary: Option<&mut WorktreeExecutionSummary>,
 ) -> Result<()> {
     for (index, decision) in worktree_removals.iter().enumerate() {
         let mut refuse = |reason: String| {
@@ -7017,11 +7788,20 @@ fn execute_worktree_removals(
             );
             continue;
         }
-        if pull_request_revalidation_required(
-            manifest.pull_requests.as_ref(),
-            decision.removal_trigger,
-        ) {
+        if decision.branch.is_some()
+            && pull_request_revalidation_required(
+                manifest.pull_requests.as_ref(),
+                decision.removal_trigger,
+            )
+        {
             if let Some(reason) = pull_request_removal_refusal(manifest, decision, ownership)? {
+                refuse(reason);
+                continue;
+            }
+        } else if decision.archive_before_remove || decision.force_remove_dirty {
+            if let Some(reason) =
+                worktree_archive_removal_refusal(manifest, decision, open_handles, ownership)?
+            {
                 refuse(reason);
                 continue;
             }
@@ -7034,28 +7814,77 @@ fn execute_worktree_removals(
         );
         flush_stderr();
         match with_protection_guard(&decision.path, SystemTime::now(), || {
-            git_status_command(
-                &manifest.current_worktree,
-                [
-                    "worktree".as_ref(),
-                    "remove".as_ref(),
-                    decision.path.as_os_str(),
-                ],
-            )
-            .with_context(|| format!("failed to remove {}", decision.path.display()))
+            let preserved = if decision.archive_before_remove {
+                let archive_policy = manifest.worktree_archive.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "archive_before_remove requested without manifest worktree_archive policy"
+                    )
+                })?;
+                let head = decision.head.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("cannot archive worktree without a resolved HEAD commit")
+                })?;
+                let trigger_label = match decision.removal_trigger {
+                    Some(WorktreeRemovalTrigger::MergedPullRequest) => "merged_pull_request",
+                    Some(WorktreeRemovalTrigger::Age) => "age",
+                    None => "unknown",
+                };
+                let unpushed_head =
+                    !worktree_archive::head_reachable_from_remote(&decision.path, head)
+                        .unwrap_or(false);
+                Some(worktree_archive::snapshot_worktree_to_archive_ref(
+                    &manifest.current_worktree,
+                    &decision.path,
+                    decision.branch.as_deref(),
+                    head,
+                    trigger_label,
+                    unpushed_head,
+                    archive_policy,
+                    SystemTime::now(),
+                )?)
+            } else {
+                None
+            };
+            if decision.force_remove_dirty {
+                git_status_command(
+                    &manifest.current_worktree,
+                    [
+                        "worktree".as_ref(),
+                        "remove".as_ref(),
+                        "--force".as_ref(),
+                        decision.path.as_os_str(),
+                    ],
+                )
+            } else {
+                git_status_command(
+                    &manifest.current_worktree,
+                    [
+                        "worktree".as_ref(),
+                        "remove".as_ref(),
+                        decision.path.as_os_str(),
+                    ],
+                )
+            }
+            .with_context(|| format!("failed to remove {}", decision.path.display()))?;
+            Ok::<Option<PreservedWorktreeRecord>, anyhow::Error>(preserved)
         })? {
             ProtectionGuardOutcome::Protected(lease) => {
                 refuse(protection_refusal_reason(&lease));
             }
-            ProtectionGuardOutcome::Executed(result) => {
-                if let Err(error) = result {
-                    // Git can refuse one checkout (or remove only part of it).
-                    // Record that failure without skipping independent cleanup.
-                    // Protection-registry errors still propagate above.
-                    refuse(format!(
-                        "Git worktree removal failed (checkout may be partially removed); no force retry: {error:#}"
-                    ));
+            ProtectionGuardOutcome::Executed(Ok(preserved)) => {
+                if let Some(summary) = summary.as_deref_mut() {
+                    summary.worktree_removals = summary.worktree_removals.saturating_add(1);
+                    if let Some(record) = preserved {
+                        summary.preserved_unpushed_work.push(record);
+                    }
                 }
+            }
+            ProtectionGuardOutcome::Executed(Err(error)) => {
+                // Git or pre-removal archival can refuse one checkout (or remove
+                // only part of it). Record that failure without skipping
+                // independent cleanup. Protection-registry errors propagate above.
+                refuse(format!(
+                    "Git worktree removal failed (checkout may be partially removed); no force retry: {error:#}"
+                ));
             }
         }
     }
@@ -7075,6 +7904,62 @@ fn pull_request_revalidation_required(
     trigger: Option<WorktreeRemovalTrigger>,
 ) -> bool {
     policy.is_some() && trigger.is_some()
+}
+
+fn worktree_archive_removal_refusal(
+    manifest: &CleanupManifest,
+    decision: &WorktreeDecision,
+    open_handles: Option<&OpenHandleSnapshot>,
+    ownership: &OwnershipPolicy,
+) -> Result<Option<String>> {
+    let context = repo_context(Some(&manifest.current_worktree))?;
+    if context.git_common_dir != manifest.git_common_dir {
+        return Ok(Some(
+            "the Git common-directory identity changed".to_string(),
+        ));
+    }
+    let now = SystemTime::now();
+    let live_worktree = inspect_worktrees_in_roots(&context, None, now)?
+        .into_iter()
+        .find(|worktree| worktree.path == decision.path);
+    let Some(live_worktree) = live_worktree else {
+        return Ok(Some("its live worktree identity is absent".to_string()));
+    };
+    let mut live_activity_unix = live_worktree.activity_unix;
+    if let Some(archive_policy) = manifest.worktree_archive.as_ref() {
+        let live_cls = worktree_archive::classify_dirty_worktree(
+            &decision.path,
+            archive_policy.max_untracked_file_bytes,
+        )?;
+        if let Some(refusal) = live_cls.refusal_reason(archive_policy.max_untracked_file_bytes) {
+            return Ok(Some(refusal));
+        }
+        live_activity_unix = max_time(live_activity_unix, live_cls.newest_non_excluded_mtime_unix);
+    }
+    if live_worktree.is_current
+        || live_worktree.head != decision.head
+        || live_worktree.branch != decision.branch
+        || live_worktree.dirty_count != decision.dirty_count
+        || live_worktree.status_sha256 != decision.status_sha256
+        || (decision.activity_unix.is_some() && live_activity_unix != decision.activity_unix)
+    {
+        return Ok(Some(
+            "its head, branch, current-worktree, or source status changed".to_string(),
+        ));
+    }
+    if manifest.check_in_use && open_handles.is_none() {
+        let fresh_ownership = process_ownership_evidence_for_paths_with_policy(
+            std::slice::from_ref(&decision.path),
+            ownership,
+        );
+        if !fresh_ownership_allows_removal(&fresh_ownership) {
+            return Ok(Some(
+                "ownership evidence captured before archive removal is incomplete or active"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a pull-request removal that was planned must not happen now, if it must
@@ -7106,12 +7991,30 @@ fn pull_request_removal_refusal(
     let Some(live_worktree) = live_worktree else {
         return Ok(Some("its live worktree identity is absent".to_string()));
     };
+    let mut live_activity_unix = live_worktree.activity_unix;
+    if decision.archive_before_remove || decision.force_remove_dirty {
+        if let Some(archive_policy) = manifest.worktree_archive.as_ref() {
+            let live_cls = worktree_archive::classify_dirty_worktree(
+                &decision.path,
+                archive_policy.max_untracked_file_bytes,
+            )?;
+            if let Some(refusal) = live_cls.refusal_reason(archive_policy.max_untracked_file_bytes)
+            {
+                return Ok(Some(refusal));
+            }
+            live_activity_unix =
+                max_time(live_activity_unix, live_cls.newest_non_excluded_mtime_unix);
+        }
+    }
     if live_worktree.is_current
         || live_worktree.detached
         || live_worktree.head != decision.head
         || live_worktree.branch != decision.branch
         || live_worktree.dirty_count != decision.dirty_count
         || live_worktree.status_sha256 != decision.status_sha256
+        || ((decision.archive_before_remove || decision.force_remove_dirty)
+            && decision.activity_unix.is_some()
+            && live_activity_unix != decision.activity_unix)
     {
         return Ok(Some(
             "its head, branch, current-worktree, or source status changed".to_string(),
@@ -8631,6 +9534,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -8704,6 +9609,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -9206,6 +10113,7 @@ mod tests {
             path: fs::canonicalize(repo.join("target"))?,
             worktree_path: fs::canonicalize(&repo)?,
             name: "target".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: None,
             mtime_nanos: None,
@@ -9260,6 +10168,7 @@ mod tests {
             path: fs::canonicalize(target)?,
             worktree_path: fs::canonicalize(repo)?,
             name: "target".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: None,
             mtime_nanos: None,
@@ -9314,6 +10223,7 @@ mod tests {
             path: fs::canonicalize(generated)?,
             worktree_path: fs::canonicalize(worktree)?,
             name: "node_modules".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: None,
             mtime_nanos: None,
@@ -9959,6 +10869,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -10075,6 +10987,7 @@ mod tests {
             path: target,
             worktree_path: repo.clone(),
             name: "target".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: None,
             mtime_nanos: None,
@@ -10131,6 +11044,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
         let run = cleanup(Some(&repo), options)?;
@@ -10167,6 +11082,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -10199,6 +11116,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -10232,6 +11151,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -10268,6 +11189,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -10469,6 +11392,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -10823,8 +11748,11 @@ mod tests {
             dirty_count: None,
             status_sha256: None,
             last_commit: None,
+            activity_unix: None,
             activity_age_days: None,
             pull_request: None,
+            archive_before_remove: false,
+            force_remove_dirty: false,
         };
         let worktrees = vec![
             decision("/worktrees/current", WorktreeAction::Keep, false),
@@ -10853,6 +11781,7 @@ mod tests {
                 path: PathBuf::from(repo).join(name),
                 worktree_path: PathBuf::from(repo),
                 name: name.to_string(),
+                has_tracked_files: false,
                 mtime: None,
                 mtime_unix: Some(mtime_unix),
                 mtime_nanos: Some(0),
@@ -10900,6 +11829,7 @@ mod tests {
                 defer_lock_timeouts: true,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
                 generated_delete_names: Vec::new(),
                 generated_report_only_names: Vec::new(),
                 generated_sweep_paths: Vec::new(),
@@ -10908,6 +11838,9 @@ mod tests {
                 prune_output: String::new(),
                 worktrees: Vec::new(),
                 generated_dirs,
+                preserved_unpushed_work: Vec::new(),
+                expired_archive_refs: 0,
+                pnpm_store_prune: None,
             },
         };
         let manifest = RootCleanupManifest {
@@ -11146,6 +12079,7 @@ mod tests {
             path: candidate.clone(),
             worktree_path: worktree,
             name: "node_modules".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: Some(mtime_unix),
             mtime_nanos: Some(mtime_nanos),
@@ -11253,6 +12187,7 @@ mod tests {
             path: candidate.clone(),
             worktree_path: fs::canonicalize(repo)?,
             name: "node_modules".to_string(),
+            has_tracked_files: false,
             mtime: None,
             mtime_unix: Some(mtime_unix),
             mtime_nanos: Some(mtime_nanos),
@@ -11310,6 +12245,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -11341,6 +12278,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -11381,6 +12320,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -11416,6 +12357,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -11577,6 +12520,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
 
@@ -11701,6 +12646,8 @@ mod tests {
                     fs4::total_space(&repo)?,
                 )),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: SystemTime::now(),
             },
             &capture,
@@ -11788,6 +12735,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &capture,
@@ -11892,6 +12841,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &capture,
@@ -12019,6 +12970,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &capture,
@@ -12103,6 +13056,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &capture,
@@ -12164,6 +13119,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -12229,6 +13186,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -12315,6 +13274,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12347,6 +13308,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12387,6 +13350,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12430,6 +13395,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12476,6 +13443,7 @@ mod tests {
                     .to_path_buf(),
                 path: path.clone(),
                 name: ".turbo".to_string(),
+                has_tracked_files: false,
                 mtime: None,
                 mtime_unix: Some(mtime_unix),
                 mtime_nanos: Some(mtime_nanos),
@@ -12528,6 +13496,7 @@ mod tests {
                 entered_filesystems: vec![filesystem_key(&repo)?],
             }),
             pull_requests: None,
+            worktree_archive: None,
             generated_delete_names: Vec::new(),
             generated_report_only_names: Vec::new(),
             generated_sweep_paths: Vec::new(),
@@ -12536,6 +13505,9 @@ mod tests {
             prune_output: String::new(),
             worktrees: Vec::new(),
             generated_dirs: vec![decision(first.clone())?, decision(second.clone())?],
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
         };
 
         let snapshot = OpenHandleSnapshot::Available(HashSet::new());
@@ -12578,6 +13550,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )
@@ -12828,6 +13802,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12866,6 +13842,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -12933,6 +13911,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -13002,6 +13982,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
         cleanup(Some(&repo), options)?;
@@ -13040,6 +14022,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -13078,6 +14062,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
         cleanup(Some(&repo), options)?;
@@ -13113,6 +14099,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -13200,6 +14188,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -13284,6 +14274,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
         let mut previous = plan_cleanup_with_protections(Some(&repo), options.clone(), &[], None)?;
@@ -13332,6 +14324,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -13393,6 +14387,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -13402,8 +14398,8 @@ mod tests {
 
     #[test]
     fn scheduled_measurement_preserves_the_execution_entry_ceiling() {
-        assert_eq!(scheduled_measurement_entry_limit(2_000_000), 250_000);
-        assert_eq!(scheduled_measurement_entry_limit(u64::MAX), 250_000);
+        assert_eq!(scheduled_measurement_entry_limit(4_000_000), 1_000_000);
+        assert_eq!(scheduled_measurement_entry_limit(u64::MAX), 1_000_000);
         assert_eq!(scheduled_measurement_entry_limit(8), 8);
     }
 
@@ -13617,6 +14613,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         }
     }
@@ -13978,6 +14976,8 @@ mod tests {
                         defer_lock_timeouts: false,
                         pressure: None,
                         pull_requests: None,
+                        worktree_archive: None,
+                        prune_pnpm_store: false,
                         now: now(),
                     },
                     &ExecutionOwnershipSource {
@@ -14119,6 +15119,7 @@ mod tests {
                 path,
                 worktree_path: worktree.clone(),
                 name: "target".to_string(),
+                has_tracked_files: false,
                 mtime: None,
                 mtime_unix: None,
                 mtime_nanos: None,
@@ -14152,6 +15153,7 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
             generated_delete_names: vec!["target".to_string()],
             generated_report_only_names: Vec::new(),
             generated_sweep_paths: Vec::new(),
@@ -14171,13 +15173,19 @@ mod tests {
                 dirty_count: Some(0),
                 status_sha256: Some("fixture".to_string()),
                 last_commit: None,
+                activity_unix: None,
                 activity_age_days: Some(30),
                 pull_request: None,
+                archive_before_remove: false,
+                force_remove_dirty: false,
             }],
             generated_dirs: vec![
                 generated(target.clone(), GeneratedDirAction::Delete, None),
                 generated(retained, GeneratedDirAction::Skip, None),
             ],
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
         };
 
         reconcile_measured_cleanup_authority(&mut manifest)?;
@@ -14279,6 +15287,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14328,6 +15338,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: None,
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14416,6 +15428,8 @@ mod tests {
             defer_lock_timeouts: false,
             pressure: None,
             pull_requests: None,
+            worktree_archive: None,
+            prune_pnpm_store: false,
             now: now(),
         };
         cleanup(Some(&repo), options)?;
@@ -14457,6 +15471,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -14490,6 +15506,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: Some(policy.clone()),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -14521,6 +15539,8 @@ mod tests {
                 defer_lock_timeouts: false,
                 pressure: Some(policy),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -14559,6 +15579,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14616,6 +15638,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14672,6 +15696,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14725,6 +15751,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14777,6 +15805,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14827,6 +15857,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14882,6 +15914,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -14941,6 +15975,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -15011,6 +16047,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
             &[],
@@ -15083,6 +16121,8 @@ mod tests {
                     entered_filesystems: Vec::new(),
                 }),
                 pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
                 now: now(),
             },
         )?;
@@ -15252,6 +16292,915 @@ mod tests {
             report.generated_dirs[0].name,
             "node_modules.partial-install"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_pr_noise_only_dirty_worktree_is_removed_outright_without_archive() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let worktree_path = repo.with_file_name("merged-noise-only");
+        add_worktree(&repo, &worktree_path, "merged-noise-only")?;
+        fs::create_dir_all(worktree_path.join(".local"))?;
+        fs::write(worktree_path.join(".local/debug.log"), "ephemeral\n")?;
+        fs::write(worktree_path.join(".DS_Store"), "finder\n")?;
+        // A recent generated dir inside a merged PR worktree must not veto
+        // merged-PR retirement when worktree_archive is enabled.
+        fs::create_dir_all(worktree_path.join("node_modules/pkg"))?;
+        fs::write(worktree_path.join("node_modules/pkg/index.js"), "ok\n")?;
+        let recent = unix_days_before_now(2);
+        for p in [
+            worktree_path.join("node_modules/pkg/index.js"),
+            worktree_path.join("node_modules/pkg"),
+            worktree_path.join("node_modules"),
+        ] {
+            set_mtime(&p, recent)?;
+        }
+
+        let canonical_wt = fs::canonicalize(&worktree_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing merged-noise-only worktree")?;
+        assert!(wt.dirty_count.unwrap_or_default() > 0);
+        let head = wt.head.clone().context("missing head")?;
+        let branch = wt.branch.clone().context("missing branch")?;
+        let evidence = pull_request_evidence(
+            &head,
+            PullRequestState::Merged,
+            Some(1_800_000_000 - 2 * 86_400),
+        );
+        let policy = WorktreeArchivePolicy::default();
+        let pr_policy = PullRequestPolicy {
+            merged_grace_days: 1,
+        };
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            10_000,
+            now(),
+            &[],
+            None,
+            Some(&pr_policy),
+            &BTreeMap::from([((branch, head), evidence)]),
+            true,
+            &HashSet::new(),
+            Some(&policy),
+        )?;
+        let decision = &decisions[0];
+        assert_eq!(decision.action, WorktreeAction::Remove);
+        assert_eq!(
+            decision.removal_trigger,
+            Some(WorktreeRemovalTrigger::MergedPullRequest)
+        );
+        assert!(!decision.archive_before_remove);
+        assert!(decision.force_remove_dirty);
+
+        // Verify structural reconciliation keeps the merged-PR removal even when
+        // a recent node_modules dir inside it is age-skipped.
+        let mut manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::Execute,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 10_000,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            worktree_archive: Some(policy),
+            generated_delete_names: vec!["node_modules".to_string()],
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: vec![decision.clone()],
+            generated_dirs: vec![GeneratedDirDecision {
+                path: canonical_wt.join("node_modules"),
+                worktree_path: canonical_wt.clone(),
+                name: "node_modules".to_string(),
+                has_tracked_files: false,
+                mtime: None,
+                mtime_unix: Some(recent),
+                mtime_nanos: Some(0),
+                effective_days: 7,
+                in_use: false,
+                ownership_evidence_complete: true,
+                worktree_in_use: false,
+                owner_free_pressure: false,
+                protection: None,
+                cleanup_class: CleanupClass::Routine,
+                identity: None,
+                measurement: None,
+                source_dirty_count_without_candidate: None,
+                source_status_sha256_without_candidate: None,
+                sweeps: Vec::new(),
+                action: GeneratedDirAction::Skip,
+                reason: "generated directory activity is newer than 7 days".to_string(),
+            }],
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        reconcile_structural_cleanup_authority(&mut manifest);
+        assert_eq!(manifest.worktrees[0].action, WorktreeAction::Remove);
+
+        let mut summary = WorktreeExecutionSummary::default();
+        let refusals = execute_cleanup_manifest_with_summary(
+            &manifest,
+            ExecutionPass::Routine,
+            Some(&mut summary),
+        )?;
+        assert!(refusals.is_empty(), "unexpected refusals: {refusals:?}");
+        assert!(!worktree_path.exists());
+        assert_eq!(summary.worktree_removals, 1);
+        assert!(summary.preserved_unpushed_work.is_empty());
+        let archive_refs = git_output(
+            &repo,
+            ["for-each-ref", "--format=%(refname)", "refs/archive/"],
+        )?;
+        assert!(archive_refs.trim().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_pr_real_source_edit_is_archived_before_removal_excluding_local_noise() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let worktree_path = repo.with_file_name("merged-post-edit");
+        add_worktree(&repo, &worktree_path, "merged-post-edit")?;
+        fs::create_dir_all(worktree_path.join("src"))?;
+        fs::write(
+            worktree_path.join("src/post_merge.rs"),
+            "pub fn keep() {}\n",
+        )?;
+        fs::create_dir_all(worktree_path.join(".local"))?;
+        fs::write(worktree_path.join(".local/trace.log"), "skip me\n")?;
+
+        let canonical_wt = fs::canonicalize(&worktree_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing merged-post-edit worktree")?;
+        let head = wt.head.clone().context("missing head")?;
+        let branch = wt.branch.clone().context("missing branch")?;
+        let evidence = pull_request_evidence(
+            &head,
+            PullRequestState::Merged,
+            Some(1_800_000_000 - 2 * 86_400),
+        );
+        let policy = WorktreeArchivePolicy::default();
+        let pr_policy = PullRequestPolicy {
+            merged_grace_days: 1,
+        };
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            10_000,
+            now(),
+            &[],
+            None,
+            Some(&pr_policy),
+            &BTreeMap::from([((branch, head), evidence)]),
+            true,
+            &HashSet::new(),
+            Some(&policy),
+        )?;
+        let decision = &decisions[0];
+        assert_eq!(decision.action, WorktreeAction::Remove);
+        assert!(decision.archive_before_remove);
+        assert!(decision.force_remove_dirty);
+
+        let manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::Execute,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 10_000,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            worktree_archive: Some(policy),
+            generated_delete_names: Vec::new(),
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: vec![decision.clone()],
+            generated_dirs: Vec::new(),
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        let mut summary = WorktreeExecutionSummary::default();
+        let refusals = execute_cleanup_manifest_with_summary(
+            &manifest,
+            ExecutionPass::Routine,
+            Some(&mut summary),
+        )?;
+        assert!(refusals.is_empty(), "unexpected refusals: {refusals:?}");
+        assert!(!worktree_path.exists());
+        assert_eq!(summary.worktree_removals, 1);
+        assert_eq!(summary.preserved_unpushed_work.len(), 1);
+
+        let record = &summary.preserved_unpushed_work[0];
+        assert_eq!(record.snapshot_kind, ArchiveSnapshotKind::SnapshotCommit);
+        assert_eq!(record.captured_files, 1);
+        let captured = git_output(
+            &repo,
+            ["show", &format!("{}:src/post_merge.rs", record.ref_name)],
+        )?;
+        assert_eq!(captured, "pub fn keep() {}\n");
+        let files = git_output(&repo, ["ls-tree", "-r", "--name-only", &record.ref_name])?;
+        assert!(!files.contains(".local/trace.log"));
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_archive_keeps_worktree_with_oversized_untracked_file() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let worktree_path = repo.with_file_name("oversized-binary");
+        add_worktree(&repo, &worktree_path, "oversized-binary")?;
+        fs::write(worktree_path.join("recording.bin"), vec![0_u8; 2048])?;
+
+        let canonical_wt = fs::canonicalize(&worktree_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing oversized-binary worktree")?;
+        let policy = WorktreeArchivePolicy {
+            retention_days: 30,
+            max_untracked_file_bytes: 512,
+        };
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            0,
+            now(),
+            &[],
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            &HashSet::new(),
+            Some(&policy),
+        )?;
+        assert_eq!(decisions[0].action, WorktreeAction::Keep);
+        assert!(decisions[0].reason.contains("recording.bin"));
+        assert!(decisions[0].reason.contains("archive limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_detached_unpushed_worktree_is_archived_and_expired_refs_pruned() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let detached_path = repo.with_file_name("detached-wip");
+        git_status_command(
+            &repo,
+            [
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "--detach".as_ref(),
+                detached_path.as_os_str(),
+                "HEAD".as_ref(),
+            ],
+        )?;
+        fs::write(detached_path.join("unpushed.txt"), "local work\n")?;
+        git_status_command(&detached_path, ["add".as_ref(), "unpushed.txt".as_ref()])?;
+        let ten_days_ago = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(10 * 86_400);
+        let commit_date = format!("{ten_days_ago} +0000");
+        let commit_status = Command::new("git")
+            .arg("-C")
+            .arg(&detached_path)
+            .args(["commit", "-m", "unpushed detached commit"])
+            .env("GIT_AUTHOR_DATE", &commit_date)
+            .env("GIT_COMMITTER_DATE", &commit_date)
+            .status()?;
+        anyhow::ensure!(
+            commit_status.success(),
+            "failed to commit old detached worktree"
+        );
+        fs::write(detached_path.join("draft.rs"), "pub fn draft() {}\n")?;
+        let old = i64::try_from(ten_days_ago).unwrap_or(0);
+        set_mtime(&detached_path.join("draft.rs"), old)?;
+
+        // Seed one expired archive ref and one manual archive ref to verify expiry scoping.
+        let head = git_output(&repo, ["rev-parse", "HEAD"])?.trim().to_string();
+        git_status_command(
+            &repo,
+            [
+                "update-ref".as_ref(),
+                "refs/archive/worktrees/20200101/ancient".as_ref(),
+                head.as_ref(),
+            ],
+        )?;
+        git_status_command(
+            &repo,
+            [
+                "update-ref".as_ref(),
+                "refs/archive/manual-keep".as_ref(),
+                head.as_ref(),
+            ],
+        )?;
+
+        let run_root = repo.parent().context("missing repo parent")?.to_path_buf();
+        let root_manifest_path = run_root.join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&root_manifest_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(root_manifest_path.clone())
+        };
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+        let run = cleanup_repositories_with_capture(
+            std::slice::from_ref(&run_root),
+            std::slice::from_ref(&repo),
+            CleanupOptions {
+                execute: true,
+                stale_days: 7,
+                generated_days: 7,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::default(),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: None,
+                pull_requests: None,
+                worktree_archive: Some(WorktreeArchivePolicy::default()),
+                prune_pnpm_store: false,
+                now: SystemTime::now(),
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(!detached_path.exists());
+        let metrics = run
+            .manifest
+            .execution_metrics
+            .as_ref()
+            .context("missing execution metrics")?;
+        assert_eq!(metrics.worktree_removals, 1);
+        assert_eq!(metrics.preserved_unpushed_work.len(), 1);
+        assert_eq!(metrics.expired_archive_refs, 1);
+        let record = &metrics.preserved_unpushed_work[0];
+        assert!(record.unpushed_head);
+        assert_eq!(record.branch, None);
+        let restored = git_output(&repo, ["show", &format!("{}:draft.rs", record.ref_name)])?;
+        assert_eq!(restored, "pub fn draft() {}\n");
+        let remaining_refs = git_output(
+            &repo,
+            ["for-each-ref", "--format=%(refname)", "refs/archive/"],
+        )?;
+        assert!(!remaining_refs.contains("refs/archive/worktrees/20200101/ancient"));
+        assert!(remaining_refs.contains("refs/archive/manual-keep"));
+        assert!(remaining_refs.contains(&record.ref_name));
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_pushed_noise_only_worktree_is_deleted_outright_without_archive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = temp.path().join("origin.git");
+        fs::create_dir_all(&bare)?;
+        git_status_command(&bare, ["init".as_ref(), "--bare".as_ref()])?;
+
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo)?;
+        git_status_command(&repo, ["init".as_ref(), "-b".as_ref(), "main".as_ref()])?;
+        git_status_command(
+            &repo,
+            ["config".as_ref(), "user.name".as_ref(), "Test".as_ref()],
+        )?;
+        git_status_command(
+            &repo,
+            [
+                "config".as_ref(),
+                "user.email".as_ref(),
+                "test@example.com".as_ref(),
+            ],
+        )?;
+        fs::write(repo.join("README.md"), "hello\n")?;
+        git_status_command(&repo, ["add".as_ref(), "README.md".as_ref()])?;
+        git_status_command(&repo, ["commit".as_ref(), "-m".as_ref(), "init".as_ref()])?;
+        git_status_command(
+            &repo,
+            [
+                "remote".as_ref(),
+                "add".as_ref(),
+                "origin".as_ref(),
+                bare.as_os_str(),
+            ],
+        )?;
+        git_status_command(
+            &repo,
+            [
+                "push".as_ref(),
+                "-u".as_ref(),
+                "origin".as_ref(),
+                "main".as_ref(),
+            ],
+        )?;
+
+        let wt_path = temp.path().join("pushed-noise");
+        add_worktree(&repo, &wt_path, "pushed-noise")?;
+        git_status_command(
+            &wt_path,
+            [
+                "push".as_ref(),
+                "-u".as_ref(),
+                "origin".as_ref(),
+                "pushed-noise".as_ref(),
+            ],
+        )?;
+        fs::create_dir_all(wt_path.join(".local"))?;
+        fs::write(wt_path.join(".local/run.log"), "noise\n")?;
+
+        let canonical_wt = fs::canonicalize(&wt_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing pushed-noise worktree")?;
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            0,
+            now(),
+            &[],
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            &HashSet::new(),
+            Some(&WorktreeArchivePolicy::default()),
+        )?;
+        assert_eq!(decisions[0].action, WorktreeAction::Remove);
+        assert_eq!(
+            decisions[0].removal_trigger,
+            Some(WorktreeRemovalTrigger::Age)
+        );
+        assert!(!decisions[0].archive_before_remove);
+        assert!(decisions[0].force_remove_dirty);
+
+        let manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::Execute,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 0,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            worktree_archive: Some(WorktreeArchivePolicy::default()),
+            generated_delete_names: Vec::new(),
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: decisions,
+            generated_dirs: Vec::new(),
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        let mut summary = WorktreeExecutionSummary::default();
+        let refusals = execute_cleanup_manifest_with_summary(
+            &manifest,
+            ExecutionPass::Routine,
+            Some(&mut summary),
+        )?;
+        assert!(refusals.is_empty(), "unexpected refusals: {refusals:?}");
+        assert!(!wt_path.exists());
+        assert_eq!(summary.worktree_removals, 1);
+        assert!(summary.preserved_unpushed_work.is_empty());
+        let refs = git_output(
+            &repo,
+            ["for-each-ref", "--format=%(refname)", "refs/archive/"],
+        )?;
+        assert!(refs.trim().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_archive_refuses_removal_if_source_changes_after_planning() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let wt_path = repo.with_file_name("changed-after-plan");
+        add_worktree(&repo, &wt_path, "changed-after-plan")?;
+        fs::write(wt_path.join("notes.rs"), "v1\n")?;
+        set_mtime(&wt_path.join("notes.rs"), unix_days_before_now(10))?;
+
+        let canonical_wt = fs::canonicalize(&wt_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing changed-after-plan worktree")?;
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            0,
+            now(),
+            &[],
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            &HashSet::new(),
+            Some(&WorktreeArchivePolicy::default()),
+        )?;
+        assert_eq!(decisions[0].action, WorktreeAction::Remove);
+        assert!(decisions[0].archive_before_remove);
+
+        // Mutate the existing dirty file in place after planning and verify TOCTOU refuses.
+        fs::write(wt_path.join("notes.rs"), "v2 edited live\n")?;
+        set_mtime(&wt_path.join("notes.rs"), unix_days_before_now(0))?;
+
+        let manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::Execute,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 0,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            worktree_archive: Some(WorktreeArchivePolicy::default()),
+            generated_delete_names: Vec::new(),
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: decisions,
+            generated_dirs: Vec::new(),
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        let mut summary = WorktreeExecutionSummary::default();
+        let refusals = execute_cleanup_manifest_with_summary(
+            &manifest,
+            ExecutionPass::Routine,
+            Some(&mut summary),
+        )?;
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].reason.contains("source status changed"));
+        assert!(wt_path.exists());
+        assert_eq!(summary.worktree_removals, 0);
+        assert!(summary.preserved_unpushed_work.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merged_pr_tracked_file_in_recent_generated_dir_still_vetoes_worktree_removal() -> Result<()>
+    {
+        let (_temp, repo) = init_repo()?;
+        let wt_path = repo.with_file_name("merged-tracked-next");
+        add_worktree(&repo, &wt_path, "merged-tracked-next")?;
+        fs::create_dir_all(wt_path.join(".next"))?;
+        fs::write(wt_path.join(".next/source.js"), "export const v = 1;\n")?;
+        git_status_command(
+            &wt_path,
+            ["add".as_ref(), "-f".as_ref(), ".next/source.js".as_ref()],
+        )?;
+        git_status_command(
+            &wt_path,
+            [
+                "commit".as_ref(),
+                "-m".as_ref(),
+                "commit tracked .next file".as_ref(),
+            ],
+        )?;
+        let recent = unix_days_before_now(0);
+        set_mtime(&wt_path.join(".next/source.js"), recent)?;
+        set_mtime(&wt_path.join(".next"), recent)?;
+
+        let canonical_wt = fs::canonicalize(&wt_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing merged-tracked-next worktree")?;
+        let next_dir = report
+            .generated_dirs
+            .iter()
+            .find(|d| d.path == canonical_wt.join(".next"))
+            .context("missing .next generated dir")?;
+        assert!(next_dir.has_tracked_files);
+        assert_eq!(next_dir.action, GeneratedDirAction::Skip);
+        assert!(
+            !next_dir.reason.contains("tracked files"),
+            "fixture must exercise activity skip reason: {}",
+            next_dir.reason
+        );
+
+        let head = wt.head.clone().context("missing head")?;
+        let branch = wt.branch.clone().context("missing branch")?;
+        let evidence = pull_request_evidence(
+            &head,
+            PullRequestState::Merged,
+            Some(1_800_000_000 - 2 * 86_400),
+        );
+        let policy = WorktreeArchivePolicy::default();
+        let pr_policy = PullRequestPolicy {
+            merged_grace_days: 1,
+        };
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            10_000,
+            now(),
+            &[],
+            None,
+            Some(&pr_policy),
+            &BTreeMap::from([((branch, head), evidence)]),
+            true,
+            &HashSet::new(),
+            Some(&policy),
+        )?;
+        assert_eq!(decisions[0].action, WorktreeAction::Remove);
+
+        let mut manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::DryRun,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 10_000,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: Some(pr_policy),
+            worktree_archive: Some(policy),
+            generated_delete_names: vec![".next".to_string()],
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: decisions,
+            generated_dirs: vec![GeneratedDirDecision {
+                path: next_dir.path.clone(),
+                worktree_path: next_dir.worktree_path.clone(),
+                name: next_dir.name.clone(),
+                has_tracked_files: next_dir.has_tracked_files,
+                mtime: next_dir.mtime.clone(),
+                mtime_unix: next_dir.mtime_unix,
+                mtime_nanos: next_dir.mtime_nanos,
+                effective_days: next_dir.effective_days,
+                in_use: false,
+                ownership_evidence_complete: true,
+                worktree_in_use: false,
+                owner_free_pressure: false,
+                protection: None,
+                cleanup_class: CleanupClass::Routine,
+                identity: None,
+                measurement: None,
+                source_dirty_count_without_candidate: None,
+                source_status_sha256_without_candidate: None,
+                sweeps: Vec::new(),
+                action: GeneratedDirAction::Skip,
+                reason: next_dir.reason.clone(),
+            }],
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        reconcile_structural_cleanup_authority(&mut manifest);
+        assert_eq!(manifest.worktrees[0].action, WorktreeAction::Keep);
+        assert!(manifest.worktrees[0]
+            .reason
+            .contains("generated candidate that must be retained"));
+        Ok(())
+    }
+
+    #[test]
+    fn single_repo_cleanup_persists_preserved_unpushed_work_in_manifest() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let wt_path = repo.with_file_name("single-repo-wip");
+        add_worktree(&repo, &wt_path, "single-repo-wip")?;
+        fs::write(wt_path.join("idea.rs"), "pub fn idea() {}\n")?;
+        let old = unix_days_before_now(20);
+        set_mtime(&wt_path.join("idea.rs"), old)?;
+
+        let head = git_output(&repo, ["rev-parse", "HEAD"])?.trim().to_string();
+        git_status_command(
+            &repo,
+            [
+                "update-ref".as_ref(),
+                "refs/archive/worktrees/20200101/old-single".as_ref(),
+                head.as_ref(),
+            ],
+        )?;
+
+        let policy = WorktreeArchivePolicy::default();
+        let open_handles = OpenHandleSnapshot::Available(HashSet::new());
+        let mut run = plan_cleanup_with_protections(
+            Some(&repo),
+            CleanupOptions {
+                execute: true,
+                stale_days: 0,
+                generated_days: 7,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::default(),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: None,
+                pull_requests: None,
+                worktree_archive: Some(policy.clone()),
+                prune_pnpm_store: false,
+                now: now(),
+            },
+            &[],
+            Some(&open_handles),
+        )?;
+        execute_single_repo_cleanup(&mut run, Some(&policy), false, Some(&open_handles))?;
+
+        assert!(!wt_path.exists());
+        assert_eq!(run.manifest.preserved_unpushed_work.len(), 1);
+        assert_eq!(run.manifest.expired_archive_refs, 1);
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&run.manifest_path)?)?;
+        let preserved = raw["preserved_unpushed_work"]
+            .as_array()
+            .context("missing preserved_unpushed_work in persisted single-repo manifest")?;
+        assert_eq!(preserved.len(), 1);
+        assert!(preserved[0]["ref_name"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("refs/archive/worktrees/")));
+        assert!(preserved[0]["restore_command"]
+            .as_str()
+            .is_some_and(|cmd| cmd.contains("worktree add")));
+        assert_eq!(raw["expired_archive_refs"].as_u64(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_inactivity_observes_file_edits_inside_untracked_directories() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let wt_path = repo.with_file_name("untracked-dir-active");
+        add_worktree(&repo, &wt_path, "untracked-dir-active")?;
+        let draft_dir = wt_path.join("draft");
+        fs::create_dir_all(&draft_dir)?;
+        let draft_file = draft_dir.join("source.rs");
+        fs::write(&draft_file, "v1\n")?;
+        let old = unix_days_before_now(60);
+        set_mtime(&draft_file, old)?;
+        set_mtime(&draft_dir, old)?;
+
+        // Edit the file inside the old untracked directory while keeping the
+        // parent directory's mtime stale (60 days old).
+        fs::write(&draft_file, "v2 freshly edited\n")?;
+        let recent = unix_days_before_now(0);
+        set_mtime(&draft_file, recent)?;
+        set_mtime(&draft_dir, old)?;
+
+        let canonical_wt = fs::canonicalize(&wt_path)?;
+        let report = audit(Some(&repo), 7, now())?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing untracked-dir-active worktree")?;
+
+        let decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt),
+            7,
+            now(),
+            &[],
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            &HashSet::new(),
+            Some(&WorktreeArchivePolicy::default()),
+        )?;
+        assert_eq!(
+            decisions[0].action,
+            WorktreeAction::Keep,
+            "fresh edit inside old untracked dir must keep the worktree active"
+        );
+        assert_eq!(decisions[0].activity_age_days, Some(0));
+
+        // Now set the nested file to 60 days old so planning schedules archival,
+        // then mutate the nested file in place after planning (keeping the
+        // parent directory mtime stale) and confirm TOCTOU refuses removal.
+        set_mtime(&draft_file, old)?;
+        set_mtime(&draft_dir, old)?;
+        let report_old = audit(Some(&repo), 7, now())?;
+        let wt_old = report_old
+            .worktrees
+            .iter()
+            .find(|w| w.path == canonical_wt)
+            .context("missing old untracked-dir-active worktree")?;
+        let old_decisions = plan_worktree_cleanup_with_policies(
+            std::slice::from_ref(wt_old),
+            7,
+            now(),
+            &[],
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            &HashSet::new(),
+            Some(&WorktreeArchivePolicy::default()),
+        )?;
+        assert_eq!(old_decisions[0].action, WorktreeAction::Remove);
+        assert!(old_decisions[0].archive_before_remove);
+
+        fs::write(&draft_file, "v3 edited after planning\n")?;
+        set_mtime(&draft_file, recent)?;
+        set_mtime(&draft_dir, old)?;
+
+        let manifest = CleanupManifest {
+            manifest_version: MANIFEST_VERSION,
+            mode: CleanupMode::Execute,
+            generated_at: "fixture".to_string(),
+            repo_root: fs::canonicalize(&repo)?,
+            current_worktree: fs::canonicalize(&repo)?,
+            git_common_dir: fs::canonicalize(repo.join(".git"))?,
+            stale_days: 7,
+            generated_days: 7,
+            generated_activity_only: true,
+            check_in_use: false,
+            cargo_lock_timeout_secs: None,
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            worktree_archive: Some(WorktreeArchivePolicy::default()),
+            generated_delete_names: Vec::new(),
+            generated_report_only_names: Vec::new(),
+            generated_sweep_paths: Vec::new(),
+            protections: Vec::new(),
+            metadata_prune_enabled: false,
+            prune_output: String::new(),
+            worktrees: old_decisions,
+            generated_dirs: Vec::new(),
+            preserved_unpushed_work: Vec::new(),
+            expired_archive_refs: 0,
+            pnpm_store_prune: None,
+        };
+        let mut summary = WorktreeExecutionSummary::default();
+        let refusals = execute_cleanup_manifest_with_summary(
+            &manifest,
+            ExecutionPass::Routine,
+            Some(&mut summary),
+        )?;
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].reason.contains("source status changed"));
+        assert!(wt_path.exists());
         Ok(())
     }
 }
