@@ -4,12 +4,15 @@ mod cargo_profiles;
 pub mod codex_migration;
 mod codex_sessions;
 mod exact_generated;
+mod executable_identity;
+mod families;
 mod gateway_storage;
 mod generated;
 mod github_pr;
 mod inventory;
 #[cfg(target_os = "macos")]
 mod macos_open_handles;
+mod measurement_progress;
 pub mod ownership_helper;
 pub mod ownership_protocol;
 mod protection;
@@ -17,7 +20,8 @@ mod protection;
 use anyhow::{bail, Context, Result};
 use cargo_incremental::{
     cargo_profile_locks_present, cargo_project_dir, execute_incremental_sweep_with_timeout,
-    is_cargo_lock_timeout, plan_incremental_sweep, with_cargo_profile_locks_timeout,
+    is_cargo_lock_timeout, is_cargo_target_mismatch, plan_incremental_sweep,
+    with_cargo_profile_locks_timeout,
 };
 use cargo_profiles::{execute_cargo_profile_reset, plan_cargo_profile_sweep};
 use rayon::prelude::*;
@@ -48,6 +52,11 @@ pub use exact_generated::{
     ApprovedGeneratedExecutionRefusal, ApprovedGeneratedExecutionResult,
     ApprovedGeneratedExecutionRun,
 };
+pub use executable_identity::ExecutableIdentity;
+pub use families::{
+    append_retention_report, collect_families, print_family_report, FamilyCollectOptions,
+    FamilyReport, RetentionReport,
+};
 pub use gateway_storage::{
     gateway_storage_report, print_gateway_storage_report, GatewayStorageOptions,
     GatewayStorageReport, DEFAULT_GATEWAY_EXACT_MAX_ENTRIES,
@@ -72,6 +81,8 @@ pub use inventory::{
     InventoryTraversalEvidence, InventoryTraversalIncompleteReason, InventoryTraversalStatus,
     INVENTORY_VERSION,
 };
+use measurement_progress::CandidateProgress;
+pub use measurement_progress::GeneratedMeasurementProgress;
 pub use protection::{
     active_protections, add_protection, list_protections, protection_for_path,
     protection_registry_path, remove_protection, renew_protection, with_protection_guard,
@@ -232,15 +243,25 @@ pub struct RootCleanupManifest {
     pub manifest_version: u64,
     pub mode: CleanupMode,
     pub generated_at: String,
+    /// The program that wrote this record. Absent from records written before
+    /// the field existed, and when the executable could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<ExecutableIdentity>,
     pub roots: Vec<PathBuf>,
     pub pressure: Option<PressureRunDecision>,
     pub repositories: Vec<CleanupRun>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_measurement_progress: Option<GeneratedMeasurementProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_metrics: Option<ExecutionMetrics>,
+    /// Advisory post-cleanup correlation; never input to an execution plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_review: Option<RetentionReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecutionMetrics {
+    pub preparation_millis: u64,
     pub planning_millis: u64,
     pub measurement_millis: u64,
     pub ownership_snapshots: u64,
@@ -249,6 +270,9 @@ pub struct ExecutionMetrics {
     pub ownership_epochs: Vec<OwnershipEpochEvidence>,
     pub ownership_incomplete_epochs: u64,
     pub mount_snapshot_millis: u64,
+    /// Planned actions that execution declined. The plan keeps its decisions,
+    /// `generated_deletions` and `realized_reclaim_bytes` count what happened,
+    /// and this list accounts for the difference.
     pub candidate_refusals: Vec<CandidateExecutionRefusal>,
     pub repository_refreshes: u64,
     pub repository_refresh_millis: u64,
@@ -1059,6 +1083,7 @@ fn plan_cleanup_with_protections_in_roots(
         generated_dirs: generated_decisions,
     };
 
+    report_uncoordinated_targets(&mut manifest)?;
     reconcile_structural_cleanup_authority(&mut manifest);
 
     let manifest_path = write_manifest(&context.git_common_dir, &manifest)?;
@@ -1086,6 +1111,15 @@ fn measure_cleanup_runs_matching_paths(
     runs: &mut [CleanupRun],
     max_entries: u64,
     only_paths: Option<&HashSet<PathBuf>>,
+) -> Result<()> {
+    measure_cleanup_runs_with_progress(runs, max_entries, only_paths, None)
+}
+
+fn measure_cleanup_runs_with_progress(
+    runs: &mut [CleanupRun],
+    max_entries: u64,
+    only_paths: Option<&HashSet<PathBuf>>,
+    mut progress: Option<&mut GeneratedMeasurementProgress>,
 ) -> Result<()> {
     if let Some(paths) = only_paths {
         for run in runs.iter_mut() {
@@ -1197,6 +1231,9 @@ fn measure_cleanup_runs_matching_paths(
     }
 
     if targets.is_empty() {
+        if let Some(progress) = progress.as_mut() {
+            progress.candidates.clear();
+        }
         for run in runs {
             reconcile_measured_cleanup_authority(&mut run.manifest)?;
             run.manifest_path = write_manifest(&run.manifest.git_common_dir, &run.manifest)?;
@@ -1206,23 +1243,80 @@ fn measure_cleanup_runs_matching_paths(
 
     let mut paths = targets
         .iter()
-        .map(|(path, target)| (target.priority, path.clone()))
+        .map(|(path, target)| {
+            (
+                progress
+                    .as_ref()
+                    .map_or(0, |progress| progress.attempts(&target.identity)),
+                target.priority,
+                path.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     paths.sort();
-    let paths = paths.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
-    let report = inventory::inventory_with_root_limit(
-        &paths,
-        InventoryOptions {
-            display_depth: 0,
-            top: 1,
-            max_entries,
-            one_filesystem: true,
-        },
-        Some(GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE),
-    )?;
+    let paths = paths
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .collect::<Vec<_>>();
+    let options = InventoryOptions {
+        display_depth: 0,
+        top: 1,
+        max_entries,
+        one_filesystem: true,
+    };
+    let measurements = if let Some(progress) = progress.as_mut() {
+        // Reuse the generated collector's completion budgeting and rotation.
+        // Counts are hints only: no inventory bytes survive from a prior run.
+        let mut next = BTreeMap::new();
+        let mut measurements = Vec::new();
+        let mut remaining = max_entries;
+        let per_candidate = scheduled_measurement_entry_limit(max_entries);
+        for path in &paths {
+            let target = &targets[path];
+            let mut attempts = progress.attempts(&target.identity);
+            let budget = inventory::measurement_budget(remaining, 1, per_candidate, true);
+            if budget > 0 {
+                let report = inventory(
+                    std::slice::from_ref(path),
+                    InventoryOptions {
+                        max_entries: budget,
+                        ..options.clone()
+                    },
+                )?;
+                for root in report.roots {
+                    remaining = remaining.saturating_sub(root.visited_entries);
+                    // A small leftover allowance must not send a large root to
+                    // the back of the queue before it gets a full attempt.
+                    if root.complete || budget == per_candidate {
+                        attempts = attempts.saturating_add(1);
+                    }
+                    measurements.push((report.generated_at_unix, root));
+                }
+            }
+            next.insert(
+                path.clone(),
+                CandidateProgress {
+                    identity: target.identity.clone(),
+                    completion_attempts: attempts,
+                },
+            );
+        }
+        progress.candidates = next;
+        measurements
+    } else {
+        let report = inventory::inventory_with_root_limit(
+            &paths,
+            options,
+            Some(GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE),
+        )?;
+        report
+            .roots
+            .into_iter()
+            .map(|root| (report.generated_at_unix, root))
+            .collect()
+    };
 
-    let measured_at_unix = report.generated_at_unix;
-    for root in report.roots {
+    for (measured_at_unix, root) in measurements {
         let Some(target) = targets.get(&root.path) else {
             continue;
         };
@@ -1270,6 +1364,72 @@ fn measure_cleanup_runs_matching_paths(
         run.manifest_path = write_manifest(&run.manifest.git_common_dir, &run.manifest)?;
     }
     Ok(())
+}
+
+fn scheduled_measurement_entry_limit(max_entries: u64) -> u64 {
+    // Match the existing execution revalidation ceiling. Completion changes
+    // budget distribution, not the size of a root we can authorize.
+    max_entries.min(GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE)
+}
+
+/// Whether a run that coordinates with Cargo is unable to delete this directory.
+///
+/// Such a run deletes a `target` directory only while holding Cargo's profile
+/// locks, so it cannot remove outputs a build is writing. A `target` without
+/// those locks gives it nothing to hold. A missing lock says nothing about
+/// whether the directory is in use, so the directory stays.
+fn target_lacks_cargo_lock_coordination(
+    name: &str,
+    path: &Path,
+    cargo_lock_timeout: Option<Duration>,
+) -> Result<bool> {
+    Ok(name == "target" && cargo_lock_timeout.is_some() && !cargo_profile_locks_present(path)?)
+}
+
+/// Classify `target` roots this run cannot delete before they are measured.
+///
+/// Execution applies the same rule and would refuse them, so planning them as
+/// `Delete` spends measurement budget and a repository refresh on an outcome
+/// that is already known. They become report-only instead of `Skip`: a `Skip`
+/// keeps the worktree that contains it, and removing a worktree has never
+/// depended on Cargo's locks.
+fn report_uncoordinated_targets(manifest: &mut CleanupManifest) -> Result<()> {
+    let cargo_lock_timeout = manifest.cargo_lock_timeout_secs.map(Duration::from_secs);
+    for decision in &mut manifest.generated_dirs {
+        if decision.action != GeneratedDirAction::Delete {
+            continue;
+        }
+        let uncoordinated = match target_lacks_cargo_lock_coordination(
+            &decision.name,
+            &decision.path,
+            cargo_lock_timeout,
+        ) {
+            Ok(uncoordinated) => uncoordinated,
+            // A build may remove its output between classification and this
+            // check. Measurement and execution treat that as already reclaimed.
+            Err(error) if error_is_not_found(&error) => false,
+            Err(error) => return Err(error),
+        };
+        if uncoordinated {
+            decision.action = GeneratedDirAction::ReportOnly;
+            decision.reason =
+                "target has no Cargo profile locks to coordinate its deletion".to_string();
+        }
+    }
+    Ok(())
+}
+
+fn error_is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .or_else(|| {
+                cause
+                    .downcast_ref::<walkdir::Error>()
+                    .and_then(walkdir::Error::io_error)
+            })
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 fn reconcile_structural_cleanup_authority(manifest: &mut CleanupManifest) {
@@ -1505,14 +1665,6 @@ struct ExecutionOwnershipSnapshot {
     evidence: ProcessOwnershipEvidence,
 }
 
-fn capture_execution_open_handles(
-    paths: &[PathBuf],
-    phase: &str,
-    metrics: &mut ExecutionMetrics,
-) -> ExecutionOwnershipSnapshot {
-    capture_execution_open_handles_with_policy(paths, phase, metrics, &OwnershipPolicy::default())
-}
-
 fn capture_execution_open_handles_with_policy(
     paths: &[PathBuf],
     phase: &str,
@@ -1689,13 +1841,7 @@ pub fn cleanup_repositories(
     repositories: &[PathBuf],
     options: CleanupOptions,
 ) -> Result<RootCleanupRun> {
-    cleanup_repositories_with_capture(
-        roots,
-        repositories,
-        options,
-        &capture_execution_open_handles,
-        &write_root_manifest,
-    )
+    cleanup_repositories_with_ownership(roots, repositories, options, OwnershipPolicy::default())
 }
 
 pub fn cleanup_repositories_with_ownership(
@@ -1707,38 +1853,115 @@ pub fn cleanup_repositories_with_ownership(
     let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
         capture_execution_open_handles_with_policy(paths, phase, metrics, &ownership)
     };
-    cleanup_repositories_with_capture(roots, repositories, options, &capture, &write_root_manifest)
+    cleanup_repositories_with_progress(
+        roots,
+        repositories,
+        options,
+        &ExecutionOwnershipSource {
+            policy: &ownership,
+            capture: &capture,
+        },
+        &write_root_manifest,
+        None,
+    )
 }
 
+/// Scheduled cleanup resumes measurement ordering from existing run manifests.
+/// The retained state can change ordering, never eligibility or byte accounting.
+pub fn cleanup_repositories_resuming_measurements(
+    roots: &[PathBuf],
+    repositories: &[PathBuf],
+    options: CleanupOptions,
+    ownership: OwnershipPolicy,
+    prior_manifests: &[PathBuf],
+) -> Result<RootCleanupRun> {
+    let roots = canonicalize_roots(roots)?;
+    let mode = if options.execute {
+        CleanupMode::Execute
+    } else {
+        CleanupMode::DryRun
+    };
+    let progress = measurement_progress::resume_progress(prior_manifests, &roots, mode)?;
+    let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+        capture_execution_open_handles_with_policy(paths, phase, metrics, &ownership)
+    };
+    cleanup_repositories_with_progress(
+        &roots,
+        repositories,
+        options,
+        &ExecutionOwnershipSource {
+            policy: &ownership,
+            capture: &capture,
+        },
+        &write_root_manifest,
+        Some(progress),
+    )
+}
+
+type OwnershipEpochCapture<'a> =
+    dyn Fn(&[PathBuf], &str, &mut ExecutionMetrics) -> ExecutionOwnershipSnapshot + 'a;
+
+/// How one run obtains process-ownership evidence.
+///
+/// Both members describe the same configured backend. A run that planned with
+/// complete evidence from one backend must not judge a later check by another.
+struct ExecutionOwnershipSource<'a> {
+    /// Backend for fresh probes taken while a mutation holds its own locks.
+    policy: &'a OwnershipPolicy,
+    /// Shared epoch snapshots, recorded in the run's metrics.
+    capture: &'a OwnershipEpochCapture<'a>,
+}
+
+#[cfg(test)]
 fn cleanup_repositories_with_capture(
     roots: &[PathBuf],
     repositories: &[PathBuf],
-    mut options: CleanupOptions,
-    capture_open_handles: &dyn Fn(
-        &[PathBuf],
-        &str,
-        &mut ExecutionMetrics,
-    ) -> ExecutionOwnershipSnapshot,
+    options: CleanupOptions,
+    capture_open_handles: &OwnershipEpochCapture<'_>,
     write_root: &dyn Fn(&RootCleanupManifest) -> Result<PathBuf>,
 ) -> Result<RootCleanupRun> {
+    cleanup_repositories_with_progress(
+        roots,
+        repositories,
+        options,
+        &ExecutionOwnershipSource {
+            policy: &OwnershipPolicy::default(),
+            capture: capture_open_handles,
+        },
+        write_root,
+        None,
+    )
+}
+
+fn cleanup_repositories_with_progress(
+    roots: &[PathBuf],
+    repositories: &[PathBuf],
+    mut options: CleanupOptions,
+    ownership: &ExecutionOwnershipSource<'_>,
+    write_root: &dyn Fn(&RootCleanupManifest) -> Result<PathBuf>,
+    mut generated_measurement_progress: Option<GeneratedMeasurementProgress>,
+) -> Result<RootCleanupRun> {
+    // Hash the file observed at the executable path before planning.
+    // Deployment must replace that path only while the job is idle.
+    let executable = executable_identity::current_executable();
+    let capture_open_handles = ownership.capture;
+    let preparation_started = Instant::now();
+    let scheduled = generated_measurement_progress.is_some();
     let roots = canonicalize_roots(roots)?;
-    let pressure = if let Some(policy) = options.pressure.as_mut() {
-        let observation_paths = pressure_observation_paths(
-            &roots,
-            repositories,
-            &options.generated_config,
-            options.now,
-        )?;
-        let observations = observe_free_space(&observation_paths)?;
+    let mut pressure_observations = if let Some(policy) = options.pressure.as_mut() {
+        if scheduled {
+            eprintln!(
+                "scheduled cleanup: observing filesystems for {} repositories",
+                repositories.len()
+            );
+        }
+        let observations = observe_free_space(&pressure_preflight_paths(&roots, repositories)?)?;
         activate_pressure_policy(policy, &observations)?;
-        Some(PressureRunDecision {
-            policy: policy.clone(),
-            observations,
-            final_observations: None,
-        })
+        Some(observations)
     } else {
         None
     };
+    let preparation_millis = duration_millis(preparation_started.elapsed());
     let generated_at = format_system_time(options.now);
     let mode = if options.execute {
         CleanupMode::Execute
@@ -1746,7 +1969,10 @@ fn cleanup_repositories_with_capture(
         CleanupMode::DryRun
     };
     let protections = active_protections(options.now)?;
-    let mut execution_metrics = options.execute.then(ExecutionMetrics::default);
+    let mut execution_metrics = options.execute.then(|| ExecutionMetrics {
+        preparation_millis,
+        ..ExecutionMetrics::default()
+    });
     let initial_ownership_paths = roots.clone();
     let mut dry_run_metrics = ExecutionMetrics::default();
     let initial_execution_snapshot = options.check_in_use.then(|| {
@@ -1757,23 +1983,68 @@ fn cleanup_repositories_with_capture(
         .as_ref()
         .map(|snapshot| &snapshot.handles);
     let planning_started = Instant::now();
-    let mut repositories = repositories
-        .par_iter()
-        .map(|repo| {
-            plan_cleanup_with_protections_in_roots(
-                Some(repo),
-                options.clone(),
-                &protections,
-                open_handles,
-                Some(&roots),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    if scheduled {
+        eprintln!(
+            "scheduled cleanup: classifying candidates after {:.1}s",
+            preparation_started.elapsed().as_secs_f64()
+        );
+    }
+    let plan = |options: &CleanupOptions| {
+        repositories
+            .par_iter()
+            .map(|repo| {
+                plan_cleanup_with_protections_in_roots(
+                    Some(repo),
+                    options.clone(),
+                    &protections,
+                    open_handles,
+                    Some(&roots),
+                )
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut repositories = plan(&options)?;
+    if let (Some(policy), Some(observations)) =
+        (options.pressure.as_mut(), pressure_observations.as_mut())
+    {
+        if cover_planned_pressure_filesystems(
+            policy,
+            observations,
+            &repositories,
+            observe_free_space,
+        )? {
+            eprintln!(
+                "cleanup: planning found a filesystem under pressure that the preflight did not observe; classifying candidates again"
+            );
+            repositories = plan(&options)?;
+        }
+    }
+    let pressure =
+        options
+            .pressure
+            .clone()
+            .zip(pressure_observations)
+            .map(|(policy, observations)| PressureRunDecision {
+                policy,
+                observations,
+                final_observations: None,
+            });
     if let Some(metrics) = execution_metrics.as_mut() {
         metrics.planning_millis = duration_millis(planning_started.elapsed());
     }
     let measurement_started = Instant::now();
-    measure_cleanup_runs(&mut repositories, GENERATED_MEASUREMENT_MAX_ENTRIES)?;
+    if scheduled {
+        eprintln!(
+            "scheduled cleanup: measuring candidates after {:.1}s",
+            preparation_started.elapsed().as_secs_f64()
+        );
+    }
+    measure_cleanup_runs_with_progress(
+        &mut repositories,
+        GENERATED_MEASUREMENT_MAX_ENTRIES,
+        None,
+        generated_measurement_progress.as_mut(),
+    )?;
     if let Some(metrics) = execution_metrics.as_mut() {
         metrics.measurement_millis = duration_millis(measurement_started.elapsed());
     }
@@ -1781,12 +2052,24 @@ fn cleanup_repositories_with_capture(
         manifest_version: MANIFEST_VERSION,
         mode,
         generated_at,
+        executable,
         roots: roots.clone(),
         pressure,
         repositories,
+        generated_measurement_progress,
         execution_metrics: execution_metrics.clone(),
+        retention_review: None,
     };
     let manifest_path = write_root(&manifest)?;
+
+    if scheduled {
+        eprintln!(
+            "scheduled cleanup: plan recorded at {} after {:.1}s; execute={}",
+            manifest_path.display(),
+            preparation_started.elapsed().as_secs_f64(),
+            options.execute
+        );
+    }
 
     if options.execute {
         for index in 0..manifest.repositories.len() {
@@ -1880,10 +2163,11 @@ fn cleanup_repositories_with_capture(
                 continue;
             }
             let execution_started = Instant::now();
-            execute_cleanup_manifest_with_snapshot(
+            let refusals = execute_cleanup_manifest_with_snapshot(
                 &manifest.repositories[index].manifest,
                 ExecutionPass::Routine,
                 execution_open_handles,
+                ownership.policy,
             )?;
             refresh_generated_candidates_after_sweeps(
                 &mut manifest.repositories[index],
@@ -1921,6 +2205,7 @@ fn cleanup_repositories_with_capture(
             metrics.realized_reclaim_bytes = metrics
                 .realized_reclaim_bytes
                 .saturating_add(realized_reclaim(&available_before, &available_after));
+            metrics.candidate_refusals.extend(refusals);
             manifest.execution_metrics = execution_metrics.clone();
             write_root(&manifest)?;
         }
@@ -2187,6 +2472,7 @@ fn cleanup_repositories_with_capture(
                             epoch_snapshot.as_ref().map(|snapshot| &snapshot.handles),
                             Some(epoch_deadline),
                             Some(&candidate_timing),
+                            ownership.policy,
                         );
                         {
                             let metrics = execution_metrics
@@ -2199,7 +2485,7 @@ fn cleanup_repositories_with_capture(
                                 .deletion_millis
                                 .saturating_add(candidate_timing.deletion_millis.get());
                         }
-                        execution_result?;
+                        let refusals = execution_result?;
                         if existed_before && !path.exists() {
                             let metrics = execution_metrics
                                 .as_mut()
@@ -2237,30 +2523,40 @@ fn cleanup_repositories_with_capture(
                                 &mut satisfied_filesystems,
                             )?;
                         } else if existed_before {
-                            let reason = if Instant::now() >= epoch_deadline {
-                                "ownership epoch expired before deletion".to_string()
-                            } else {
-                                revalidate_generated_candidate(
-                                    &decision,
-                                    epoch_snapshot.as_ref().map(|snapshot| &snapshot.handles),
-                                    Some(&epoch_mount_points),
-                                )
-                                .err()
-                                .map(|error| format!("{error:#}"))
-                                .unwrap_or_else(|| {
-                                    "candidate remained after guarded deletion".to_string()
-                                })
-                            };
-                            persist_candidate_refusal(
-                                &mut manifest,
-                                &mut execution_metrics,
-                                CandidateExecutionRefusal {
+                            // Prefer the reason the attempt itself gave. A
+                            // candidate that was passed over without one is
+                            // explained by checking it again.
+                            let refusals = if refusals.is_empty() {
+                                let reason = if Instant::now() >= epoch_deadline {
+                                    "ownership epoch expired before deletion".to_string()
+                                } else {
+                                    revalidate_generated_candidate(
+                                        &decision,
+                                        epoch_snapshot.as_ref().map(|snapshot| &snapshot.handles),
+                                        Some(&epoch_mount_points),
+                                    )
+                                    .err()
+                                    .map(|error| format!("{error:#}"))
+                                    .unwrap_or_else(|| {
+                                        "candidate remained after guarded deletion".to_string()
+                                    })
+                                };
+                                vec![CandidateExecutionRefusal {
                                     candidate: decision.path.clone(),
                                     worktree: decision.worktree_path.clone(),
                                     reason,
-                                },
-                                write_root,
-                            )?;
+                                }]
+                            } else {
+                                refusals
+                            };
+                            for refusal in refusals {
+                                persist_candidate_refusal(
+                                    &mut manifest,
+                                    &mut execution_metrics,
+                                    refusal,
+                                    write_root,
+                                )?;
+                            }
                         }
                     }
                     manifest.execution_metrics = execution_metrics.clone();
@@ -2310,8 +2606,8 @@ fn cleanup_repositories_with_capture(
                     index,
                     &options,
                     ExecutionPass::PressureWorktrees,
-                    None,
                     worktree_snapshot.as_ref().map(|snapshot| &snapshot.handles),
+                    ownership.policy,
                     execution_metrics
                         .as_mut()
                         .context("execute mode has no execution metrics")?,
@@ -2457,29 +2753,77 @@ fn realized_reclaim(before: &[PressureObservation], after: &[PressureObservation
         .fold(0, u64::saturating_add)
 }
 
-fn pressure_observation_paths(
-    roots: &[PathBuf],
-    repositories: &[PathBuf],
-    generated_config: &GeneratedDirConfig,
-    now: SystemTime,
-) -> Result<Vec<PathBuf>> {
+/// Locations whose filesystems decide pressure before planning starts: the
+/// configured roots and every live worktree inside them.
+///
+/// Listing worktrees costs one Git command per repository. Generated
+/// candidates are left out because finding them is the expensive half of
+/// planning. [`cover_planned_pressure_filesystems`] accounts for them once
+/// planning has found them.
+fn pressure_preflight_paths(roots: &[PathBuf], repositories: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let worktrees = repositories
+        .par_iter()
+        .map(|repository| {
+            Ok(listed_worktrees_in_roots(repository, Some(roots))?
+                .into_iter()
+                .filter(|entry| entry.prunable.is_none() && entry.path.exists())
+                .map(|entry| fs::canonicalize(&entry.path).unwrap_or(entry.path))
+                .collect::<Vec<_>>())
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut paths = roots.to_vec();
-    for repository in repositories {
-        let context = repo_context(Some(repository))?;
-        let worktrees = inspect_worktrees_in_roots(&context, Some(roots), now)?;
-        for worktree in worktrees
-            .iter()
-            .filter(|worktree| worktree.exists && worktree.prunable.is_none())
-        {
-            paths.push(worktree.path.clone());
-            paths.extend(
-                generated_candidates(worktree, generated_config)?
-                    .into_iter()
-                    .map(|candidate| candidate.path),
-            );
-        }
-    }
+    paths.extend(worktrees.into_iter().flatten());
     Ok(paths)
+}
+
+/// Extend pressure coverage to filesystems that only planning could find.
+///
+/// A generated candidate usually shares its worktree's filesystem, which the
+/// preflight observed. A candidate behind a nested mount does not, and one
+/// root may span several devices. The plan lists every candidate, so observing
+/// its paths establishes the same coverage as discovering candidates up front
+/// without discovering them twice.
+///
+/// Returns whether the newly observed filesystems changed which ones are under
+/// pressure. The plan was then classified with an incomplete policy and has to
+/// be made again; that second pass is the bounded cost of the uncommon case.
+fn cover_planned_pressure_filesystems(
+    policy: &mut PressurePolicy,
+    observations: &mut Vec<PressureObservation>,
+    planned: &[CleanupRun],
+    observe: impl Fn(&[PathBuf]) -> Result<Vec<PressureObservation>>,
+) -> Result<bool> {
+    let planned_paths = planned
+        .iter()
+        .flat_map(|run| {
+            run.manifest
+                .worktrees
+                .iter()
+                .filter(|decision| !decision.metadata_prunable)
+                .map(|decision| decision.path.clone())
+                .chain(
+                    run.manifest
+                        .generated_dirs
+                        .iter()
+                        .map(|decision| decision.path.clone()),
+                )
+        })
+        .collect::<Vec<_>>();
+    let observed = observations
+        .iter()
+        .map(|observation| observation.filesystem.clone())
+        .collect::<HashSet<_>>();
+    let unobserved = observe(&planned_paths)?
+        .into_iter()
+        .filter(|observation| !observed.contains(&observation.filesystem))
+        .collect::<Vec<_>>();
+    if unobserved.is_empty() {
+        return Ok(false);
+    }
+    observations.extend(unobserved);
+    let entered_before = policy.entered_filesystems.clone();
+    activate_pressure_policy(policy, observations)?;
+    Ok(policy.entered_filesystems != entered_before)
 }
 
 fn refresh_and_execute_repository(
@@ -2487,8 +2831,8 @@ fn refresh_and_execute_repository(
     index: usize,
     options: &CleanupOptions,
     pass: ExecutionPass,
-    only_generated_path: Option<&Path>,
     open_handles: Option<&OpenHandleSnapshot>,
+    ownership: &OwnershipPolicy,
     metrics: &mut ExecutionMetrics,
 ) -> Result<()> {
     let repo_root = manifest.repositories[index].manifest.repo_root.clone();
@@ -2510,13 +2854,6 @@ fn refresh_and_execute_repository(
         Some(&roots),
     )?;
     carry_generated_measurements(&manifest.repositories[index], &mut refreshed)?;
-    if let Some(path) = only_generated_path {
-        measure_cleanup_runs_matching(
-            std::slice::from_mut(&mut refreshed),
-            GENERATED_MEASUREMENT_MAX_ENTRIES_PER_CANDIDATE,
-            Some(path),
-        )?;
-    }
     metrics.repository_refresh_millis = metrics
         .repository_refresh_millis
         .saturating_add(duration_millis(refresh_started.elapsed()));
@@ -2524,14 +2861,17 @@ fn refresh_and_execute_repository(
         write_manifest(&refreshed.manifest.git_common_dir, &refreshed.manifest)?;
     manifest.repositories[index] = refreshed;
     write_root_manifest(manifest)?;
-    execute_cleanup_manifest_matching_with_snapshot(
+    let refusals = execute_cleanup_manifest_matching_with_snapshot(
         &manifest.repositories[index].manifest,
         pass,
-        only_generated_path,
+        None,
         open_handles,
         None,
         None,
-    )
+        ownership,
+    )?;
+    metrics.candidate_refusals.extend(refusals);
+    Ok(())
 }
 
 fn pressure_epoch_ownership_paths(
@@ -3173,7 +3513,31 @@ impl CandidateExecutionTiming {
     }
 }
 
-fn execute_cleanup_manifest(manifest: &CleanupManifest, pass: ExecutionPass) -> Result<()> {
+/// Planned actions one execution pass declined, each with the reason given
+/// when it was declined.
+type ExecutionRefusals = Vec<CandidateExecutionRefusal>;
+
+/// Report a planned action that execution is declining, and keep the reason
+/// for the run record.
+fn refuse_execution(
+    refusals: &mut ExecutionRefusals,
+    candidate: &Path,
+    worktree: &Path,
+    reason: impl Into<String>,
+) {
+    let reason = reason.into();
+    eprintln!("  keeping {} because {reason}", candidate.display());
+    refusals.push(CandidateExecutionRefusal {
+        candidate: candidate.to_path_buf(),
+        worktree: worktree.to_path_buf(),
+        reason,
+    });
+}
+
+fn execute_cleanup_manifest(
+    manifest: &CleanupManifest,
+    pass: ExecutionPass,
+) -> Result<ExecutionRefusals> {
     execute_cleanup_manifest_matching(manifest, pass, None)
 }
 
@@ -3181,19 +3545,24 @@ fn execute_cleanup_manifest_with_snapshot(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
     open_handles: Option<&OpenHandleSnapshot>,
-) -> Result<()> {
-    if pass != ExecutionPass::Routine {
-        return execute_cleanup(manifest, pass, None, open_handles, None, None);
-    }
-    execute_planned_metadata_prune(manifest)?;
-    execute_cleanup(manifest, pass, None, open_handles, None, None)
+    ownership: &OwnershipPolicy,
+) -> Result<ExecutionRefusals> {
+    execute_cleanup_manifest_matching_with_snapshot(
+        manifest,
+        pass,
+        None,
+        open_handles,
+        None,
+        None,
+        ownership,
+    )
 }
 
 fn execute_cleanup_manifest_matching(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
     only_generated_path: Option<&Path>,
-) -> Result<()> {
+) -> Result<ExecutionRefusals> {
     execute_cleanup_manifest_matching_with_snapshot(
         manifest,
         pass,
@@ -3201,6 +3570,7 @@ fn execute_cleanup_manifest_matching(
         None,
         None,
         None,
+        &OwnershipPolicy::default(),
     )
 }
 
@@ -3211,18 +3581,11 @@ fn execute_cleanup_manifest_matching_with_snapshot(
     open_handles: Option<&OpenHandleSnapshot>,
     ownership_deadline: Option<Instant>,
     timing: Option<&CandidateExecutionTiming>,
-) -> Result<()> {
-    if pass != ExecutionPass::Routine {
-        return execute_cleanup(
-            manifest,
-            pass,
-            only_generated_path,
-            open_handles,
-            ownership_deadline,
-            timing,
-        );
+    ownership: &OwnershipPolicy,
+) -> Result<ExecutionRefusals> {
+    if pass == ExecutionPass::Routine {
+        execute_planned_metadata_prune(manifest)?;
     }
-    execute_planned_metadata_prune(manifest)?;
     execute_cleanup(
         manifest,
         pass,
@@ -3230,6 +3593,7 @@ fn execute_cleanup_manifest_matching_with_snapshot(
         open_handles,
         ownership_deadline,
         timing,
+        ownership,
     )
 }
 
@@ -3683,6 +4047,9 @@ pub fn print_root_triage(report: &RootTriageReport) {
 }
 
 pub fn print_root_cleanup(run: &RootCleanupRun) {
+    if let Some(report) = &run.manifest.retention_review {
+        report.print();
+    }
     let removed_worktrees = run
         .manifest
         .repositories
@@ -3706,6 +4073,13 @@ pub fn print_root_cleanup(run: &RootCleanupRun) {
         .count();
 
     println!("aggregate manifest: {}", run.manifest_path.display());
+    if let Some(executable) = &run.manifest.executable {
+        println!(
+            "executable: {} (sha256 {})",
+            executable.path.display(),
+            executable.sha256
+        );
+    }
     println!(
         "discovery roots: {}, repositories: {}",
         run.manifest.roots.len(),
@@ -3745,7 +4119,8 @@ pub fn print_root_cleanup(run: &RootCleanupRun) {
     }
     if let Some(metrics) = &run.manifest.execution_metrics {
         let control_plane_millis = metrics
-            .planning_millis
+            .preparation_millis
+            .saturating_add(metrics.planning_millis)
             .saturating_add(metrics.measurement_millis)
             .saturating_add(metrics.ownership_snapshot_millis)
             .saturating_add(metrics.mount_snapshot_millis)
@@ -3762,6 +4137,21 @@ pub fn print_root_cleanup(run: &RootCleanupRun) {
             metrics.deletion_millis,
             format_bytes(metrics.realized_reclaim_bytes)
         );
+        if !metrics.candidate_refusals.is_empty() {
+            println!(
+                "execution refusals: {} planned actions were kept",
+                metrics.candidate_refusals.len()
+            );
+            for refusal in metrics.candidate_refusals.iter().take(25) {
+                println!("- {}: {}", refusal.candidate.display(), refusal.reason);
+            }
+            if metrics.candidate_refusals.len() > 25 {
+                println!(
+                    "- ... and {} more (see manifest)",
+                    metrics.candidate_refusals.len() - 25
+                );
+            }
+        }
     }
     for repository in &run.manifest.repositories {
         println!();
@@ -3803,19 +4193,28 @@ fn inspect_worktrees_in_roots(
     roots: Option<&[PathBuf]>,
     now: SystemTime,
 ) -> Result<Vec<WorktreeInfo>> {
-    let mut raw = parse_worktree_list(&git_output(
-        &context.current_worktree,
-        ["worktree", "list", "--porcelain"],
-    )?);
-    if let Some(roots) = roots {
-        raw.retain(|entry| path_is_within_roots(&entry.path, roots));
-    }
+    let raw = listed_worktrees_in_roots(&context.current_worktree, roots)?;
     let current_canonical = fs::canonicalize(&context.current_worktree)?;
 
     raw.into_par_iter()
-        .filter(|entry| !entry.bare)
         .map(|entry| inspect_worktree(entry, &current_canonical, now))
         .collect()
+}
+
+/// The repository's non-bare worktrees as Git lists them, without inspecting
+/// their contents.
+fn listed_worktrees_in_roots(
+    repository: &Path,
+    roots: Option<&[PathBuf]>,
+) -> Result<Vec<RawWorktree>> {
+    let mut raw = parse_worktree_list(&git_output(
+        repository,
+        ["worktree", "list", "--porcelain"],
+    )?);
+    raw.retain(|entry| {
+        !entry.bare && roots.is_none_or(|roots| path_is_within_roots(&entry.path, roots))
+    });
+    Ok(raw)
 }
 
 fn path_is_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
@@ -5239,11 +5638,6 @@ fn match_process_ownership(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn process_ownership_evidence_for_paths(paths: &[PathBuf]) -> ProcessOwnershipEvidence {
-    process_ownership_evidence_for_paths_with_policy(paths, &OwnershipPolicy::default())
-}
-
-#[cfg(target_os = "macos")]
 pub(crate) fn process_ownership_evidence_for_paths_with_policy(
     paths: &[PathBuf],
     policy: &OwnershipPolicy,
@@ -5278,11 +5672,6 @@ pub(crate) fn process_ownership_evidence_for_paths_with_policy(
         || capture_global_lsof_raw(None),
     );
     process_ownership_evidence_from_raw(paths, observed_at_unix, capture)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) fn process_ownership_evidence_for_paths(paths: &[PathBuf]) -> ProcessOwnershipEvidence {
-    process_ownership_evidence_for_paths_with_policy(paths, &OwnershipPolicy::default())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -5330,11 +5719,6 @@ fn process_ownership_evidence_from_raw(
         error: capture.error,
         observations,
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn process_ownership_evidence_for_paths(paths: &[PathBuf]) -> ProcessOwnershipEvidence {
-    process_ownership_evidence_for_paths_with_policy(paths, &OwnershipPolicy::default())
 }
 
 #[cfg(not(unix))]
@@ -5972,6 +6356,12 @@ fn sort_generated_deletions(
     });
 }
 
+/// Carry out one pass of a plan.
+///
+/// `ownership` is the run's configured backend. Checks that need evidence
+/// fresher than `open_handles`, because they run while a mutation holds its own
+/// locks, must probe with it. Probing with a different backend can refuse work
+/// that the plan's complete evidence allowed.
 fn execute_cleanup(
     manifest: &CleanupManifest,
     pass: ExecutionPass,
@@ -5979,7 +6369,9 @@ fn execute_cleanup(
     open_handles: Option<&OpenHandleSnapshot>,
     ownership_deadline: Option<Instant>,
     timing: Option<&CandidateExecutionTiming>,
-) -> Result<()> {
+    ownership: &OwnershipPolicy,
+) -> Result<ExecutionRefusals> {
+    let mut refusals = ExecutionRefusals::new();
     let mut worktree_removals = manifest
         .worktrees
         .iter()
@@ -6134,18 +6526,20 @@ fn execute_cleanup(
         if decision.action != GeneratedDirAction::Delete {
             continue;
         }
-        if execution_owned_worktrees.contains(&decision.worktree_path) {
-            eprintln!(
-                "  keeping {} because its worktree has current or incomplete ownership evidence",
-                decision.path.display()
+        let mut refuse = |reason: String| {
+            refuse_execution(
+                &mut refusals,
+                &decision.path,
+                &decision.worktree_path,
+                reason,
             );
+        };
+        if execution_owned_worktrees.contains(&decision.worktree_path) {
+            refuse("its worktree has current or incomplete ownership evidence".to_string());
             continue;
         }
         if execution_open_generated_dirs.contains(&decision.path) {
-            eprintln!(
-                "  keeping {} because a running process has open files inside it",
-                decision.path.display()
-            );
+            refuse("a running process has open files inside it".to_string());
             continue;
         }
         let result = match with_protection_guard(&decision.path, SystemTime::now(), || {
@@ -6155,57 +6549,53 @@ fn execute_cleanup(
                 timing,
                 || {
                     if pass != ExecutionPass::Routine {
-                        match revalidate_before_ownership_deadline(ownership_deadline, || {
-                            revalidate_generated_candidate(decision, execution_open_handles, None)
-                        }) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                eprintln!(
-                                    "  keeping {} because its ownership epoch expired while waiting for or revalidating deletion authority",
-                                    decision.path.display()
-                                );
-                                return Ok(false);
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "  keeping {} because immediate candidate revalidation failed: {error:#}",
-                                    decision.path.display()
-                                );
-                                return Ok(false);
-                            }
-                        }
-                    } else if ownership_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        eprintln!(
-                            "  keeping {} because its ownership epoch expired while waiting for deletion authority",
-                            decision.path.display()
+                        return Ok(
+                            match revalidate_before_ownership_deadline(ownership_deadline, || {
+                                revalidate_generated_candidate(
+                                    decision,
+                                    execution_open_handles,
+                                    None,
+                                )
+                            }) {
+                                Ok(true) => None,
+                                Ok(false) => Some(
+                                    "its ownership epoch expired while waiting for or revalidating deletion authority"
+                                        .to_string(),
+                                ),
+                                Err(error) => Some(format!(
+                                    "immediate candidate revalidation failed: {error:#}"
+                                )),
+                            },
                         );
-                        return Ok(false);
                     }
-                    Ok(true)
+                    Ok(ownership_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                        .then(|| {
+                            "its ownership epoch expired while waiting for deletion authority"
+                                .to_string()
+                        }))
                 },
             )
         })? {
             ProtectionGuardOutcome::Protected(lease) => {
-                print_execution_protection(&decision.path, &lease);
+                refuse(protection_refusal_reason(&lease));
                 continue;
             }
             ProtectionGuardOutcome::Executed(result) => result,
         };
-        let removed = match result {
-            Ok(removed) => removed,
+        match result {
+            Ok(GeneratedRemoval::Kept(reason)) => refuse(reason),
+            Ok(GeneratedRemoval::Removed | GeneratedRemoval::Absent) => {}
+            Err(error) if is_cargo_target_mismatch(&error) => {
+                refuse(format!("its Cargo layout cannot be coordinated: {error:#}"));
+            }
             Err(error) if manifest.defer_lock_timeouts && is_cargo_lock_timeout(&error) => {
                 write_deferred_cargo_action(decision, &run_id, &error)?;
-                eprintln!(
-                    "  deferred {} until a later run: {error:#}",
-                    decision.path.display()
-                );
-                continue;
+                refuse(format!(
+                    "its Cargo lock wait was deferred to a later run: {error:#}"
+                ));
             }
             Err(error) => return Err(error),
-        };
-        if !removed {
-            continue;
         }
     }
 
@@ -6225,24 +6615,44 @@ fn execute_cleanup(
                 decision,
                 &run_id,
                 manifest.cargo_lock_timeout_secs.map(Duration::from_secs),
+                ownership,
             )
         })? {
             ProtectionGuardOutcome::Protected(lease) => {
-                print_execution_protection(&decision.path, &lease);
+                refuse_execution(
+                    &mut refusals,
+                    &decision.path,
+                    &decision.worktree_path,
+                    protection_refusal_reason(&lease),
+                );
                 continue;
             }
             ProtectionGuardOutcome::Executed(result) => result,
         };
-        if let Err(error) = result {
-            if manifest.defer_lock_timeouts && is_cargo_lock_timeout(&error) {
-                write_deferred_cargo_action(decision, &run_id, &error)?;
-                eprintln!(
-                    "  deferred {} until a later run: {error:#}",
-                    decision.path.display()
-                );
-                continue;
+        match result {
+            Ok(kept) => {
+                for (path, reason) in kept {
+                    refuse_execution(&mut refusals, &path, &decision.worktree_path, reason);
+                }
             }
-            return Err(error);
+            Err(error) if is_cargo_target_mismatch(&error) => {
+                refuse_execution(
+                    &mut refusals,
+                    &decision.path,
+                    &decision.worktree_path,
+                    format!("its Cargo layout cannot be coordinated: {error:#}"),
+                );
+            }
+            Err(error) if manifest.defer_lock_timeouts && is_cargo_lock_timeout(&error) => {
+                write_deferred_cargo_action(decision, &run_id, &error)?;
+                refuse_execution(
+                    &mut refusals,
+                    &decision.path,
+                    &decision.worktree_path,
+                    format!("its Cargo lock wait was deferred to a later run: {error:#}"),
+                );
+            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -6252,9 +6662,11 @@ fn execute_cleanup(
         &worktree_removals,
         &mut satisfied_filesystems,
         execution_open_handles,
+        ownership,
+        &mut refusals,
     )?;
 
-    Ok(())
+    Ok(refusals)
 }
 
 fn revalidate_generated_candidate(
@@ -6582,8 +6994,13 @@ fn execute_worktree_removals(
     worktree_removals: &[&WorktreeDecision],
     satisfied_filesystems: &mut HashSet<String>,
     open_handles: Option<&OpenHandleSnapshot>,
+    ownership: &OwnershipPolicy,
+    refusals: &mut ExecutionRefusals,
 ) -> Result<()> {
     for (index, decision) in worktree_removals.iter().enumerate() {
+        let mut refuse = |reason: String| {
+            refuse_execution(refusals, &decision.path, &decision.path, reason);
+        };
         if !decision.path.exists() {
             continue;
         }
@@ -6595,14 +7012,19 @@ fn execute_worktree_removals(
         if manifest.check_in_use
             && !execution_snapshot_allows_worktree_removal(decision, open_handles)
         {
+            refuse(
+                "the shared execution snapshot is incomplete or has active ownership".to_string(),
+            );
             continue;
         }
         if pull_request_revalidation_required(
             manifest.pull_requests.as_ref(),
             decision.removal_trigger,
-        ) && !revalidate_pull_request_removal(manifest, decision)?
-        {
-            continue;
+        ) {
+            if let Some(reason) = pull_request_removal_refusal(manifest, decision, ownership)? {
+                refuse(reason);
+                continue;
+            }
         }
         eprintln!(
             "[worktree {}/{}] removing {}",
@@ -6623,9 +7045,18 @@ fn execute_worktree_removals(
             .with_context(|| format!("failed to remove {}", decision.path.display()))
         })? {
             ProtectionGuardOutcome::Protected(lease) => {
-                print_execution_protection(&decision.path, &lease);
+                refuse(protection_refusal_reason(&lease));
             }
-            ProtectionGuardOutcome::Executed(result) => result?,
+            ProtectionGuardOutcome::Executed(result) => {
+                if let Err(error) = result {
+                    // Git can refuse one checkout (or remove only part of it).
+                    // Record that failure without skipping independent cleanup.
+                    // Protection-registry errors still propagate above.
+                    refuse(format!(
+                        "Git worktree removal failed (checkout may be partially removed); no force retry: {error:#}"
+                    ));
+                }
+            }
         }
     }
 
@@ -6636,15 +7067,7 @@ fn execution_snapshot_allows_worktree_removal(
     decision: &WorktreeDecision,
     open_handles: Option<&OpenHandleSnapshot>,
 ) -> bool {
-    let owned = dirs_with_open_handles(std::iter::once(decision.path.as_path()), open_handles);
-    if !owned.is_empty() {
-        eprintln!(
-            "  keeping {} because the shared execution snapshot is incomplete or has active ownership",
-            decision.path.display()
-        );
-        return false;
-    }
-    true
+    dirs_with_open_handles(std::iter::once(decision.path.as_path()), open_handles).is_empty()
 }
 
 fn pull_request_revalidation_required(
@@ -6654,43 +7077,34 @@ fn pull_request_revalidation_required(
     policy.is_some() && trigger.is_some()
 }
 
-fn revalidate_pull_request_removal(
+/// Why a pull-request removal that was planned must not happen now, if it must
+/// not.
+fn pull_request_removal_refusal(
     manifest: &CleanupManifest,
     decision: &WorktreeDecision,
-) -> Result<bool> {
+    ownership: &OwnershipPolicy,
+) -> Result<Option<String>> {
     let Some(policy) = manifest.pull_requests.as_ref() else {
-        eprintln!(
-            "  keeping {} because PR-policy removal has no manifest policy",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some("PR-policy removal has no manifest policy".to_string()));
     };
     let Some(planned_evidence) = decision.pull_request.as_ref() else {
-        eprintln!(
-            "  keeping {} because PR-policy removal has no planned pull-request evidence",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some(
+            "PR-policy removal has no planned pull-request evidence".to_string(),
+        ));
     };
 
     let context = repo_context(Some(&manifest.current_worktree))?;
     if context.git_common_dir != manifest.git_common_dir {
-        eprintln!(
-            "  keeping {} because the Git common-directory identity changed",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some(
+            "the Git common-directory identity changed".to_string(),
+        ));
     }
     let now = SystemTime::now();
     let live_worktree = inspect_worktrees_in_roots(&context, None, now)?
         .into_iter()
         .find(|worktree| worktree.path == decision.path);
     let Some(live_worktree) = live_worktree else {
-        eprintln!(
-            "  keeping {} because its live worktree identity is absent",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some("its live worktree identity is absent".to_string()));
     };
     if live_worktree.is_current
         || live_worktree.detached
@@ -6699,11 +7113,9 @@ fn revalidate_pull_request_removal(
         || live_worktree.dirty_count != decision.dirty_count
         || live_worktree.status_sha256 != decision.status_sha256
     {
-        eprintln!(
-            "  keeping {} because its head, branch, current-worktree, or source status changed",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some(
+            "its head, branch, current-worktree, or source status changed".to_string(),
+        ));
     }
 
     let fresh = github_pr::observe_pull_requests(
@@ -6727,23 +7139,22 @@ fn revalidate_pull_request_removal(
         None => false,
     });
     if !evidence_matches {
-        eprintln!(
-            "  keeping {} because exact-head merged-PR evidence is incomplete, changed, or inside the grace period",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some(
+            "exact-head merged-PR evidence is incomplete, changed, or inside the grace period"
+                .to_string(),
+        ));
     }
 
-    let fresh_ownership =
-        process_ownership_evidence_for_paths(std::slice::from_ref(&decision.path));
+    let fresh_ownership = process_ownership_evidence_for_paths_with_policy(
+        std::slice::from_ref(&decision.path),
+        ownership,
+    );
     if !fresh_ownership_allows_removal(&fresh_ownership) {
-        eprintln!(
-            "  keeping {} because ownership evidence captured after PR revalidation is incomplete or active",
-            decision.path.display()
-        );
-        return Ok(false);
+        return Ok(Some(
+            "ownership evidence captured after PR revalidation is incomplete or active".to_string(),
+        ));
     }
-    Ok(true)
+    Ok(None)
 }
 
 fn fresh_ownership_allows_removal(evidence: &ProcessOwnershipEvidence) -> bool {
@@ -6917,72 +7328,72 @@ fn generated_rebuild_rank(name: &str) -> u8 {
     }
 }
 
-fn print_execution_protection(path: &Path, lease: &ProtectionMatch) {
-    eprintln!(
-        "  keeping {} because protection {} is active until {}: {}",
-        path.display(),
+fn protection_refusal_reason(lease: &ProtectionMatch) -> String {
+    format!(
+        "protection {} is active until {}: {}",
         lease.id,
         format_unix_seconds(lease.expires_at_unix),
         lease.reason
-    );
+    )
 }
 
-#[cfg(test)]
-fn remove_generated_directory(
-    decision: &GeneratedDirDecision,
-    cargo_lock_timeout: Option<Duration>,
-    before_remove: impl Fn() -> Result<bool>,
-) -> Result<bool> {
-    remove_generated_directory_with_timing(decision, cargo_lock_timeout, None, before_remove)
+/// What a guarded attempt to delete one generated directory did.
+#[derive(Debug, PartialEq, Eq)]
+enum GeneratedRemoval {
+    Removed,
+    /// Already gone when the attempt began, so nothing was kept.
+    Absent,
+    /// Still present, for this reason.
+    Kept(String),
 }
 
+/// Delete one generated directory, holding Cargo's profile locks when the run
+/// coordinates with Cargo.
+///
+/// `refusal` runs immediately before deletion, under those locks, and returns
+/// a reason when the directory must be kept after all.
 fn remove_generated_directory_with_timing(
     decision: &GeneratedDirDecision,
     cargo_lock_timeout: Option<Duration>,
     timing: Option<&CandidateExecutionTiming>,
-    before_remove: impl Fn() -> Result<bool>,
-) -> Result<bool> {
+    refusal: impl Fn() -> Result<Option<String>>,
+) -> Result<GeneratedRemoval> {
     if !decision.path.exists() {
-        return Ok(false);
+        return Ok(GeneratedRemoval::Absent);
     }
 
     let remove = || {
         let revalidation_started = Instant::now();
-        let should_remove = before_remove();
+        let refusal = refusal();
         if let Some(timing) = timing {
             timing.record_revalidation(revalidation_started.elapsed());
         }
-        if !should_remove? {
-            return Ok(false);
+        if let Some(reason) = refusal? {
+            return Ok(GeneratedRemoval::Kept(reason));
         }
         let deletion_started = Instant::now();
         let result = fs::remove_dir_all(&decision.path)
             .map_err(Into::into)
-            .map(|()| true);
+            .map(|()| GeneratedRemoval::Removed);
         if let Some(timing) = timing {
             timing.record_deletion(deletion_started.elapsed());
         }
         result
     };
-    if decision.name == "target"
-        && cargo_lock_timeout.is_some()
-        && cargo_profile_locks_present(&decision.path)?
-    {
+    if target_lacks_cargo_lock_coordination(&decision.name, &decision.path, cargo_lock_timeout)? {
+        return Ok(GeneratedRemoval::Kept(
+            "it has no Cargo profile locks to coordinate".to_string(),
+        ));
+    }
+    if decision.name == "target" && cargo_lock_timeout.is_some() {
         return with_cargo_profile_locks_timeout(
             &decision.path,
             &decision.worktree_path,
             cargo_lock_timeout,
             |_| remove(),
         )?;
-    } else if decision.name == "target" && cargo_lock_timeout.is_some() {
-        eprintln!(
-            "  keeping {} because it has no Cargo profile locks to coordinate",
-            decision.path.display()
-        );
-    } else {
-        return remove();
     }
-    Ok(false)
+    remove()
 }
 
 fn write_deferred_cargo_action(
@@ -7011,11 +7422,15 @@ fn write_deferred_cargo_action(
     Ok(())
 }
 
+/// Run a directory's planned in-place sweeps. Returns the planned sweep
+/// candidates that were kept, each with its reason.
 fn run_sweeps(
     decision: &GeneratedDirDecision,
     run_id: &str,
     cargo_lock_timeout: Option<Duration>,
-) -> Result<()> {
+    ownership: &OwnershipPolicy,
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut kept = Vec::new();
     for sweep in &decision.sweeps {
         match sweep.tool {
             SweepTool::RustcIncremental => {
@@ -7035,14 +7450,19 @@ fn run_sweeps(
                     .limit
                     .age_days()
                     .context("cargo-profile-reset requires an age-days limit")?;
-                execute_cargo_profile_reset(
-                    &decision.path,
-                    &decision.worktree_path,
-                    &sweep.profile_candidates,
-                    days,
-                    run_id,
-                    cargo_lock_timeout,
-                )?;
+                kept.extend(
+                    execute_cargo_profile_reset(
+                        &decision.path,
+                        &decision.worktree_path,
+                        &sweep.profile_candidates,
+                        days,
+                        run_id,
+                        cargo_lock_timeout,
+                        ownership,
+                    )?
+                    .into_iter()
+                    .map(|retention| (retention.path, retention.reason)),
+                );
             }
             // External cargo-sweep failures remain non-fatal so the rest of
             // the planned cleanup can continue.
@@ -7100,13 +7520,17 @@ fn run_sweeps(
                     Ok(Err(error)) => {
                         eprintln!("  sweep failed to launch: {error}");
                     }
-                    Err(error) if is_cargo_lock_timeout(&error) => return Err(error),
+                    Err(error)
+                        if is_cargo_lock_timeout(&error) || is_cargo_target_mismatch(&error) =>
+                    {
+                        return Err(error)
+                    }
                     Err(error) => eprintln!("  sweep skipped: {error:#}"),
                 }
             }
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 fn flush_stderr() {
@@ -7430,14 +7854,19 @@ fn git_bytes<const N: usize>(cwd: &Path, args: [&str; N]) -> Result<Vec<u8>> {
 }
 
 fn git_status_command<const N: usize>(cwd: &Path, args: [&OsStr; N]) -> Result<()> {
-    let status = Command::new("git")
+    let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .status()
+        .output()
         .with_context(|| format!("failed to run git in {}", cwd.display()))?;
 
-    if !status.success() {
-        bail!("git command failed in {}", cwd.display());
+    if !output.status.success() {
+        bail!(
+            "git command failed in {} ({}): {}",
+            cwd.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
 
     Ok(())
@@ -8796,14 +9225,26 @@ mod tests {
             reason: "stale target".to_string(),
         };
 
-        let error =
-            remove_generated_directory(&decision, Some(Duration::from_millis(20)), || Ok(true))
-                .expect_err("contended target deletion should time out");
+        let error = remove_generated_directory_with_timing(
+            &decision,
+            Some(Duration::from_millis(20)),
+            None,
+            || Ok(None),
+        )
+        .expect_err("contended target deletion should time out");
         assert!(is_cargo_lock_timeout(&error));
         assert!(decision.path.exists());
 
         held.unlock()?;
-        remove_generated_directory(&decision, Some(Duration::from_secs(1)), || Ok(true))?;
+        assert_eq!(
+            remove_generated_directory_with_timing(
+                &decision,
+                Some(Duration::from_secs(1)),
+                None,
+                || Ok(None),
+            )?,
+            GeneratedRemoval::Removed
+        );
         assert!(!decision.path.exists());
         Ok(())
     }
@@ -8838,8 +9279,27 @@ mod tests {
             reason: "stale target".to_string(),
         };
 
-        remove_generated_directory(&decision, Some(Duration::from_millis(20)), || Ok(true))?;
+        assert_eq!(
+            remove_generated_directory_with_timing(
+                &decision,
+                Some(Duration::from_millis(20)),
+                None,
+                || Ok(None),
+            )?,
+            GeneratedRemoval::Kept("it has no Cargo profile locks to coordinate".to_string())
+        );
         assert!(decision.path.exists());
+
+        // The same directory is deletable by a run that does not coordinate
+        // with Cargo; only the coordinating run needs the locks.
+        assert_eq!(
+            remove_generated_directory_with_timing(&decision, None, None, || Ok(None))?,
+            GeneratedRemoval::Removed
+        );
+        assert_eq!(
+            remove_generated_directory_with_timing(&decision, None, None, || Ok(None))?,
+            GeneratedRemoval::Absent
+        );
         Ok(())
     }
 
@@ -8873,12 +9333,15 @@ mod tests {
             reason: "pressure fixture".to_string(),
         };
         let timing = CandidateExecutionTiming::default();
-        let removed =
+        let removal =
             remove_generated_directory_with_timing(&decision, None, Some(&timing), || {
                 std::thread::sleep(Duration::from_millis(5));
-                Ok(false)
+                Ok(Some("fixture revalidation failed".to_string()))
             })?;
-        assert!(!removed);
+        assert_eq!(
+            removal,
+            GeneratedRemoval::Kept("fixture revalidation failed".to_string())
+        );
         assert!(decision.path.exists());
         assert!(timing.revalidation_millis.get() >= 5);
         assert_eq!(timing.deletion_millis.get(), 0);
@@ -9643,6 +10106,7 @@ mod tests {
             &decision,
             "cargo-sweep-timeout-test",
             Some(Duration::from_millis(20)),
+            &OwnershipPolicy::default(),
         )
         .expect_err("cargo-sweep coordination timeout should propagate");
         assert!(is_cargo_lock_timeout(&error));
@@ -10020,6 +10484,7 @@ mod tests {
         assert_eq!(decision.removal_trigger, Some(WorktreeRemovalTrigger::Age));
         assert!(run.manifest.pull_requests.is_none());
 
+        let mut refusals = ExecutionRefusals::new();
         execute_worktree_removals(
             &run.manifest,
             ExecutionPass::Routine,
@@ -10028,9 +10493,17 @@ mod tests {
             Some(&OpenHandleSnapshot::Available(HashSet::from([
                 worktree_path.join("src/held.rs"),
             ]))),
+            &OwnershipPolicy::default(),
+            &mut refusals,
         )?;
 
         assert!(worktree_path.exists());
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].candidate, worktree_path);
+        assert_eq!(
+            refusals[0].reason,
+            "the shared execution snapshot is incomplete or has active ownership"
+        );
         Ok(())
     }
 
@@ -10439,6 +10912,9 @@ mod tests {
         };
         let manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
+            executable: None,
+            generated_measurement_progress: None,
             mode: CleanupMode::DryRun,
             generated_at: "fixture".to_string(),
             roots: vec![PathBuf::from("/code")],
@@ -10607,6 +11083,9 @@ mod tests {
         let path = temp.path().join("aggregate.json");
         let mut manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
+            executable: None,
+            generated_measurement_progress: None,
             mode: CleanupMode::Execute,
             generated_at: "fixture".to_string(),
             roots: Vec::new(),
@@ -11155,6 +11634,109 @@ mod tests {
     }
 
     #[test]
+    fn refused_git_removal_does_not_abort_later_routine_or_pressure_cleanup() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let blocked = temp.path().join("a-blocked");
+        let removable = temp.path().join("b-removable");
+        add_worktree(&repo, &blocked, "blocked-branch")?;
+        add_worktree(&repo, &removable, "removable-branch")?;
+        let blocked = fs::canonicalize(blocked)?;
+        let removable = fs::canonicalize(removable)?;
+        let (_later_temp, later_repo) = init_repo()?;
+        let later_repo = fs::canonicalize(later_repo)?;
+        let routine_cache = later_repo.join(".turbo");
+        let pressure_cache = repo.join(".turbo");
+        for (cache, age_days) in [(&routine_cache, 40), (&pressure_cache, 2)] {
+            fs::create_dir(cache)?;
+            fs::write(cache.join("artifact"), "regenerable fixture")?;
+            let modified = system_time_to_unix(SystemTime::now())
+                .context("invalid fixture time")?
+                - age_days * 86_400;
+            set_mtime(&cache.join("artifact"), modified)?;
+            set_mtime(cache, modified)?;
+        }
+        let aggregate_path = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate_path.clone())
+        };
+        let locked = Cell::new(false);
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            if phase == format!("routine_execute:{}", repo.display()) && !locked.replace(true) {
+                // Refuse the planned removal in Git itself, after fresh planning.
+                // No permission dependence or process-global command mock.
+                git_output(&repo, ["worktree", "lock", blocked.to_str().unwrap()]).unwrap();
+            }
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+        let run = cleanup_repositories_with_capture(
+            &[fs::canonicalize(temp.path())?, later_repo.clone()],
+            &[repo.clone(), later_repo],
+            CleanupOptions {
+                execute: true,
+                stale_days: 30,
+                generated_days: 30,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::default(),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: Some(fixture_pressure_policy(
+                    fs4::total_space(&repo)?,
+                    fs4::total_space(&repo)?,
+                )),
+                pull_requests: None,
+                now: SystemTime::now(),
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(blocked.join("README.md").exists(), "no forced removal");
+        assert!(!removable.exists(), "later worktree must still be removed");
+        assert!(
+            !routine_cache.exists(),
+            "later repository must still run: {:#?}",
+            run.manifest
+        );
+        assert!(
+            !pressure_cache.exists(),
+            "pressure cleanup must still run: {:#?}",
+            run.manifest
+        );
+        let metrics = run.manifest.execution_metrics.as_ref().unwrap();
+        assert!(metrics.pressure_epochs > 0);
+        let refusals = &metrics.candidate_refusals;
+        assert_eq!(refusals.len(), 1, "{refusals:#?}");
+        assert_eq!(refusals[0].candidate, blocked);
+        assert!(refusals[0].reason.contains("locked"), "{refusals:#?}");
+        assert!(refusals[0].reason.contains("no force retry"));
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&aggregate_path)?)?;
+        assert_eq!(
+            persisted["execution_metrics"]["candidate_refusals"][0]["reason"],
+            refusals[0].reason
+        );
+        assert!(persisted["pressure"]["final_observations"].is_array());
+        git_output(&repo, ["worktree", "unlock", blocked.to_str().unwrap()])?;
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_routine_helper_epoch_refuses_the_repository() -> Result<()> {
         let (temp, repo) = init_repo()?;
         let repo = fs::canonicalize(repo)?;
@@ -11323,13 +11905,32 @@ mod tests {
             !incremental_root.exists(),
             "execution-time ownership should retain target and run its granular fallback sweep"
         );
+        let metrics = run
+            .manifest
+            .execution_metrics
+            .as_ref()
+            .context("execution metrics are absent")?;
+        assert_eq!(metrics.ownership_snapshots, 2);
         assert_eq!(
-            run.manifest
-                .execution_metrics
-                .as_ref()
-                .context("execution metrics are absent")?
-                .ownership_snapshots,
-            2
+            planned(&run.manifest.repositories[0], &candidate)?.action,
+            GeneratedDirAction::Delete,
+            "the plan still records what was planned"
+        );
+        assert_eq!(metrics.generated_deletions, 0);
+        let refusal = metrics
+            .candidate_refusals
+            .iter()
+            .find(|refusal| refusal.candidate == candidate)
+            .context("the kept deletion was not recorded as a refusal")?;
+        assert_eq!(refusal.worktree, repo);
+        assert_eq!(
+            refusal.reason,
+            "its worktree has current or incomplete ownership evidence"
+        );
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&aggregate_manifest)?)?;
+        assert_eq!(
+            persisted["execution_metrics"]["candidate_refusals"][0]["reason"],
+            refusal.reason
         );
         Ok(())
     }
@@ -11945,6 +12546,7 @@ mod tests {
             Some(&snapshot),
             None,
             None,
+            &OwnershipPolicy::default(),
         )?;
         assert!(!first.exists());
         assert!(second.exists());
@@ -12028,6 +12630,9 @@ mod tests {
         let filesystem = filesystem_key(&first)?;
         let manifest = RootCleanupManifest {
             manifest_version: MANIFEST_VERSION,
+            retention_review: None,
+            executable: None,
+            generated_measurement_progress: None,
             mode: CleanupMode::Execute,
             generated_at: "fixture".to_string(),
             roots: vec![temp.path().to_path_buf()],
@@ -12065,31 +12670,134 @@ mod tests {
     }
 
     #[test]
-    fn pressure_observes_repository_worktrees_and_generated_candidates() -> Result<()> {
+    fn pressure_preflight_observes_roots_and_live_worktrees_without_discovering_candidates(
+    ) -> Result<()> {
         let (temp, repo) = init_repo()?;
         let linked = temp.path().join("pressure-linked");
         add_worktree(&repo, &linked, "pressure-linked-branch")?;
         fs::create_dir_all(linked.join("target/debug"))?;
         fs::write(linked.join("target/debug/.cargo-lock"), "")?;
+        let removed = temp.path().join("pressure-removed");
+        add_worktree(&repo, &removed, "pressure-removed-branch")?;
+        fs::remove_dir_all(&removed)?;
         let root = fs::canonicalize(temp.path())?;
 
-        let paths = pressure_observation_paths(
-            std::slice::from_ref(&root),
-            std::slice::from_ref(&repo),
-            &GeneratedDirConfig::default(),
-            now(),
-        )?;
-        let linked = fs::canonicalize(linked)?;
-        assert!(paths.contains(&linked));
-        assert!(paths.contains(&linked.join("target")));
+        let paths =
+            pressure_preflight_paths(std::slice::from_ref(&root), std::slice::from_ref(&repo))?;
 
-        let observations = observe_free_space(&paths)?;
-        let device_count = paths
+        let linked = fs::canonicalize(linked)?;
+        assert_eq!(
+            paths.iter().collect::<HashSet<_>>(),
+            HashSet::from([&root, &fs::canonicalize(&repo)?, &linked]),
+            "only the root and worktrees that still exist are observed up front"
+        );
+
+        // The plan lists the candidate the preflight left out. On one
+        // filesystem its coverage is already complete, so nothing is added.
+        let run = completion_fixture_run(&linked)?;
+        assert!(run
+            .manifest
+            .generated_dirs
             .iter()
-            .map(|path| filesystem_key(path))
-            .collect::<Result<HashSet<_>>>()?
-            .len();
-        assert_eq!(observations.len(), device_count);
+            .any(|decision| decision.path == linked.join("target")));
+        let mut policy = fixture_pressure_policy(0, 0);
+        let mut observations = observe_free_space(&paths)?;
+        activate_pressure_policy(&mut policy, &observations)?;
+        let observed_before = observations.len();
+        assert!(!cover_planned_pressure_filesystems(
+            &mut policy,
+            &mut observations,
+            std::slice::from_ref(&run),
+            observe_free_space,
+        )?);
+        assert_eq!(observations.len(), observed_before);
+        Ok(())
+    }
+
+    fn fixture_pressure_policy(enter_bytes: u64, target_bytes: u64) -> PressurePolicy {
+        PressurePolicy {
+            enter_bytes,
+            target_bytes,
+            generated_days: 1,
+            stale_days: 7,
+            owner_free_generated: false,
+            active: false,
+            entered_filesystems: Vec::new(),
+        }
+    }
+
+    /// A candidate behind a nested mount is on a filesystem that neither its
+    /// root nor its worktree reveals. The fixture stands in for that mount by
+    /// reporting the candidate on a device of its own.
+    #[test]
+    fn planned_candidates_extend_pressure_coverage_to_nested_filesystems() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let candidate = completion_fixture_root(&repo, "node_modules", 1)?;
+        let run = completion_fixture_run(&repo)?;
+        let nested = |available_bytes: u64, total_bytes: u64| {
+            let candidate = candidate.clone();
+            move |paths: &[PathBuf]| {
+                assert!(
+                    paths.contains(&candidate),
+                    "every planned candidate must be offered for observation"
+                );
+                Ok(vec![PressureObservation {
+                    path: candidate.clone(),
+                    filesystem: "device:nested".to_string(),
+                    available_bytes,
+                    total_bytes,
+                }])
+            }
+        };
+        let preflight = || -> Result<_> {
+            let mut policy = fixture_pressure_policy(100, 500);
+            let observations = vec![PressureObservation {
+                path: repo.clone(),
+                filesystem: "device:root".to_string(),
+                available_bytes: 1_000,
+                total_bytes: 10_000,
+            }];
+            activate_pressure_policy(&mut policy, &observations)?;
+            assert!(!policy.active);
+            Ok((policy, observations))
+        };
+
+        // Under its entry threshold: the plan was classified without it.
+        let (mut policy, mut observations) = preflight()?;
+        assert!(cover_planned_pressure_filesystems(
+            &mut policy,
+            &mut observations,
+            std::slice::from_ref(&run),
+            nested(10, 1_000),
+        )?);
+        assert!(policy.active);
+        assert_eq!(policy.entered_filesystems, ["device:nested"]);
+        assert_eq!(observations.len(), 2);
+
+        // Ample space: it is recorded, and the plan already stands.
+        let (mut policy, mut observations) = preflight()?;
+        assert!(!cover_planned_pressure_filesystems(
+            &mut policy,
+            &mut observations,
+            std::slice::from_ref(&run),
+            nested(900, 1_000),
+        )?);
+        assert!(!policy.active);
+        assert_eq!(observations.len(), 2);
+
+        // Activation rules still apply to a filesystem found this way.
+        let (mut policy, mut observations) = preflight()?;
+        let error = cover_planned_pressure_filesystems(
+            &mut policy,
+            &mut observations,
+            std::slice::from_ref(&run),
+            nested(10, 400),
+        )
+        .expect_err("a reclaim target above the nested filesystem's capacity is refused");
+        assert!(error
+            .to_string()
+            .contains("exceeds total filesystem capacity"));
         Ok(())
     }
 
@@ -12668,6 +13376,733 @@ mod tests {
                     measurement.complete && measurement.metrics.errors == 0
                 })
         }));
+        Ok(())
+    }
+
+    fn completion_fixture_run(repo: &Path) -> Result<CleanupRun> {
+        plan_cleanup_with_protections(
+            Some(repo),
+            CleanupOptions {
+                execute: false,
+                stale_days: 30,
+                generated_days: 7,
+                generated_activity_only: true,
+                check_in_use: false,
+                generated_config: GeneratedDirConfig::default(),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: None,
+                pull_requests: None,
+                now: now(),
+            },
+            &[],
+            None,
+        )
+    }
+
+    #[test]
+    fn scheduled_measurement_preserves_the_execution_entry_ceiling() {
+        assert_eq!(scheduled_measurement_entry_limit(2_000_000), 250_000);
+        assert_eq!(scheduled_measurement_entry_limit(u64::MAX), 250_000);
+        assert_eq!(scheduled_measurement_entry_limit(8), 8);
+    }
+
+    fn completion_fixture_root(repo: &Path, name: &str, files: usize) -> Result<PathBuf> {
+        let path = repo.join(name);
+        fs::create_dir_all(&path)?;
+        let old = unix_days_before_now(10);
+        for index in 0..files {
+            let file = path.join(format!("file-{index}"));
+            fs::write(&file, "fixture")?;
+            set_mtime(&file, old)?;
+        }
+        set_mtime(&path, old)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn scheduled_measurement_completes_large_roots_over_bounded_runs() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let first = completion_fixture_root(&repo, ".next", 6)?;
+        let second = completion_fixture_root(&repo, "node_modules", 6)?;
+        let mut progress = GeneratedMeasurementProgress::default();
+        let mut completed = HashSet::new();
+        for iteration in 0..2 {
+            let mut run = completion_fixture_run(&repo)?;
+            measure_cleanup_runs_with_progress(
+                std::slice::from_mut(&mut run),
+                8,
+                None,
+                Some(&mut progress),
+            )?;
+            assert!(
+                run.manifest
+                    .generated_dirs
+                    .iter()
+                    .filter_map(|d| d.measurement.as_ref())
+                    .map(|m| m.visited_entries)
+                    .sum::<u64>()
+                    <= 8
+            );
+            for decision in &run.manifest.generated_dirs {
+                if decision.measurement.as_ref().is_some_and(|m| m.complete) {
+                    completed.insert(decision.name.clone());
+                } else {
+                    assert_ne!(decision.action, GeneratedDirAction::Delete);
+                }
+            }
+            if iteration == 0 {
+                // Neither fits the old equal-share allowance of four entries.
+                assert_eq!(completed, HashSet::from([".next".to_string()]));
+                assert_eq!(progress.attempts(&generated_dir_identity(&second)?), 0);
+            }
+            // Exercise the persisted representation used by the next run.
+            progress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
+        }
+        assert_eq!(completed.len(), 2);
+        assert!(first.exists() && second.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_measurement_rotates_oversize_roots_and_remeasures_fresh() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let huge = completion_fixture_root(&repo, ".next", 12)?;
+        let later = completion_fixture_root(&repo, "node_modules", 6)?;
+        let mut progress = GeneratedMeasurementProgress::default();
+        let mut first = completion_fixture_run(&repo)?;
+        measure_cleanup_runs_with_progress(
+            std::slice::from_mut(&mut first),
+            8,
+            None,
+            Some(&mut progress),
+        )?;
+        assert_eq!(progress.attempts(&generated_dir_identity(&huge)?), 1);
+        assert_eq!(progress.attempts(&generated_dir_identity(&later)?), 0);
+        assert!(first
+            .manifest
+            .generated_dirs
+            .iter()
+            .all(|d| d.action != GeneratedDirAction::Delete));
+        let mut second = completion_fixture_run(&repo)?;
+        measure_cleanup_runs_with_progress(
+            std::slice::from_mut(&mut second),
+            8,
+            None,
+            Some(&mut progress),
+        )?;
+        assert!(second.manifest.generated_dirs.iter().any(
+            |d| d.name == "node_modules" && d.measurement.as_ref().is_some_and(|m| m.complete)
+        ));
+
+        // Changed content cannot inherit the previous complete byte census,
+        // even when root identity and sampled activity are unchanged.
+        let old_identity = generated_dir_identity(&later)?;
+        fs::write(later.join("file-0"), vec![0u8; 8192])?;
+        set_mtime(&later.join("file-0"), unix_days_before_now(10))?;
+        assert_eq!(old_identity, generated_dir_identity(&later)?);
+        let mut third = completion_fixture_run(&repo)?;
+        measure_cleanup_runs_with_progress(
+            std::slice::from_mut(&mut third),
+            32,
+            None,
+            Some(&mut progress),
+        )?;
+        let current = third
+            .manifest
+            .generated_dirs
+            .iter()
+            .find(|d| d.name == "node_modules")
+            .unwrap();
+        assert!(current.measurement.as_ref().unwrap().metrics.logical_bytes >= 8192);
+
+        // A replacement directory starts its own ordering history.
+        fs::rename(&later, repo.join("saved-node-modules"))?;
+        completion_fixture_root(&repo, "node_modules", 1)?;
+        assert_eq!(progress.attempts(&generated_dir_identity(&later)?), 0);
+        assert!(huge.exists() && later.exists());
+        Ok(())
+    }
+
+    /// Device and filesystem numbers are reassigned at every boot. The first
+    /// run gives the oversize root its turn; after a simulated reboot the
+    /// smaller root must still go first, or the rotation would restart and
+    /// re-sample the same root every time the machine restarts.
+    #[test]
+    fn rotation_hints_survive_device_renumbering_without_carrying_measurements() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let huge = completion_fixture_root(&repo, ".next", 12)?;
+        let later = completion_fixture_root(&repo, "node_modules", 6)?;
+        let mut progress = GeneratedMeasurementProgress::default();
+        let mut first = completion_fixture_run(&repo)?;
+        measure_cleanup_runs_with_progress(
+            std::slice::from_mut(&mut first),
+            8,
+            None,
+            Some(&mut progress),
+        )?;
+        assert_eq!(progress.attempts(&generated_dir_identity(&huge)?), 1);
+
+        for candidate in progress.candidates.values_mut() {
+            candidate.identity.device = candidate.identity.device.map(|device| device + 1);
+            candidate.identity.filesystem = "device:renumbered".to_string();
+        }
+        let persisted = serde_json::to_value(&progress)?;
+        for candidate in persisted["candidates"]
+            .as_object()
+            .context("progress has no candidate map")?
+            .values()
+        {
+            assert_eq!(
+                candidate
+                    .as_object()
+                    .context("candidate progress is not an object")?
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>(),
+                HashSet::from(["completion_attempts", "identity"]),
+                "hints must not carry measurement bytes into the next run"
+            );
+        }
+        let mut progress: GeneratedMeasurementProgress = serde_json::from_value(persisted)?;
+        assert_eq!(progress.attempts(&generated_dir_identity(&huge)?), 1);
+
+        let mut second = completion_fixture_run(&repo)?;
+        measure_cleanup_runs_with_progress(
+            std::slice::from_mut(&mut second),
+            8,
+            None,
+            Some(&mut progress),
+        )?;
+        let measured = second
+            .manifest
+            .generated_dirs
+            .iter()
+            .find(|decision| decision.name == "node_modules")
+            .context("missing node_modules decision")?;
+        assert!(
+            measured
+                .measurement
+                .as_ref()
+                .is_some_and(|measurement| measurement.complete),
+            "the root that has not had a turn goes first after a reboot"
+        );
+        // Authority comes from this run's own observation of the directory.
+        let live = generated_dir_identity(&later)?;
+        assert_eq!(measured.identity.as_ref(), Some(&live));
+        assert_eq!(
+            progress.candidates[&live.canonical_path].identity, live,
+            "the next checkpoint records the identity observed now"
+        );
+        assert!(huge.exists() && later.exists());
+        Ok(())
+    }
+
+    fn coordinating_cleanup_options(execute: bool) -> CleanupOptions {
+        CleanupOptions {
+            execute,
+            stale_days: 14,
+            generated_days: 0,
+            generated_activity_only: true,
+            check_in_use: false,
+            generated_config: GeneratedDirConfig::from_names_with_default_sweeps(
+                false,
+                false,
+                vec!["target".to_string(), "node_modules".to_string()],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            cargo_lock_timeout: Some(Duration::from_secs(10)),
+            defer_lock_timeouts: false,
+            pressure: None,
+            pull_requests: None,
+            now: now(),
+        }
+    }
+
+    fn cargo_fixture_with_locked_target(directory: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(directory.join("src"))?;
+        fs::write(
+            directory.join("Cargo.toml"),
+            "[package]\nname = \"coordination-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        fs::write(directory.join("src/lib.rs"), "pub fn fixture() {}\n")?;
+        let profile = directory.join("target/debug");
+        fs::create_dir_all(profile.join("deps"))?;
+        fs::write(profile.join(".cargo-lock"), "")?;
+        fs::write(profile.join("deps/libfixture.rlib"), "artifact")?;
+        Ok(directory.join("target"))
+    }
+
+    #[test]
+    fn cargo_layout_mismatch_is_retained_and_later_targets_are_cleaned() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let stale = cargo_fixture_with_locked_target(&repo.join("a-old"))?;
+        let valid = cargo_fixture_with_locked_target(&repo.join("z-valid"))?;
+        let mut run = plan_cleanup_with_protections(
+            Some(&repo),
+            coordinating_cleanup_options(true),
+            &[],
+            None,
+        )?;
+        measure_cleanup_runs(
+            std::slice::from_mut(&mut run),
+            GENERATED_MEASUREMENT_MAX_ENTRIES,
+        )?;
+        assert_eq!(planned(&run, &stale)?.action, GeneratedDirAction::Delete);
+        assert_eq!(planned(&run, &valid)?.action, GeneratedDirAction::Delete);
+
+        // The build moves after planning. The old directory still has real
+        // Cargo locks, but locking them no longer coordinates the current build.
+        fs::create_dir_all(repo.join("a-old/.cargo"))?;
+        fs::write(
+            repo.join("a-old/.cargo/config.toml"),
+            "[build]\ntarget-dir = 'current-target'\n",
+        )?;
+        let refusals = execute_cleanup_manifest(&run.manifest, ExecutionPass::Routine)?;
+        assert!(stale.join("debug/deps/libfixture.rlib").is_file());
+        assert!(
+            !valid.exists(),
+            "a refusal must not abort the later valid target"
+        );
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].candidate, stale);
+        assert!(refusals[0]
+            .reason
+            .contains("does not match Cargo's reported target/build directory"));
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_layout_metadata_errors_still_fail_the_run() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let target = cargo_fixture_with_locked_target(&repo)?;
+        let mut run = plan_cleanup_with_protections(
+            Some(&repo),
+            coordinating_cleanup_options(true),
+            &[],
+            None,
+        )?;
+        measure_cleanup_runs(
+            std::slice::from_mut(&mut run),
+            GENERATED_MEASUREMENT_MAX_ENTRIES,
+        )?;
+        fs::write(repo.join("Cargo.toml"), "[invalid manifest")?;
+        let error = execute_cleanup_manifest(&run.manifest, ExecutionPass::Routine).unwrap_err();
+        assert!(!is_cargo_target_mismatch(&error));
+        assert!(format!("{error:#}").contains("cargo metadata failed"));
+        assert!(target.join("debug/deps/libfixture.rlib").is_file());
+        Ok(())
+    }
+
+    fn planned<'a>(run: &'a CleanupRun, path: &Path) -> Result<&'a GeneratedDirDecision> {
+        run.manifest
+            .generated_dirs
+            .iter()
+            .find(|decision| decision.path == path)
+            .with_context(|| format!("no decision for {}", path.display()))
+    }
+
+    /// The December 1 nightly planned six lockless `target` roots as
+    /// deletions, measured them ahead of `node_modules`, and then refused each
+    /// one at execution without recording it.
+    #[test]
+    fn coordinating_plan_reports_lockless_targets_before_measuring_them() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let lockless = repo.join("dbt/target");
+        fs::create_dir_all(&lockless)?;
+        fs::write(lockless.join("manifest.json"), "{}")?;
+        let locked = cargo_fixture_with_locked_target(&repo.join("crate"))?;
+        let node_modules = completion_fixture_root(&repo, "node_modules", 2)?;
+        let stale_worktree = temp.path().join("stale-linked");
+        add_worktree(&repo, &stale_worktree, "stale-linked-branch")?;
+        let stale_worktree = fs::canonicalize(stale_worktree)?;
+        fs::create_dir_all(stale_worktree.join("target"))?;
+        fs::write(stale_worktree.join("target/output"), "stale")?;
+        let root = fs::canonicalize(temp.path())?;
+        let aggregate = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate.clone())
+        };
+        let capture =
+            |_: &[PathBuf], _: &str, _: &mut ExecutionMetrics| -> ExecutionOwnershipSnapshot {
+                unreachable!("check_in_use is disabled for this fixture")
+            };
+
+        let run = cleanup_repositories_with_progress(
+            std::slice::from_ref(&root),
+            std::slice::from_ref(&repo),
+            coordinating_cleanup_options(false),
+            &ExecutionOwnershipSource {
+                policy: &OwnershipPolicy::default(),
+                capture: &capture,
+            },
+            &write_root,
+            Some(GeneratedMeasurementProgress::default()),
+        )?;
+        let plan = &run.manifest.repositories[0];
+
+        for path in [&lockless, &stale_worktree.join("target")] {
+            let decision = planned(plan, path)?;
+            assert_eq!(decision.action, GeneratedDirAction::ReportOnly);
+            assert_eq!(
+                decision.reason,
+                "target has no Cargo profile locks to coordinate its deletion"
+            );
+            assert!(decision.measurement.is_none() && decision.identity.is_none());
+        }
+        for path in [&locked, &node_modules] {
+            let decision = planned(plan, path)?;
+            assert_eq!(decision.action, GeneratedDirAction::Delete);
+            assert!(decision
+                .measurement
+                .as_ref()
+                .is_some_and(|measurement| measurement.complete));
+        }
+        assert_eq!(
+            run.manifest
+                .generated_measurement_progress
+                .as_ref()
+                .context("scheduled run has no measurement checkpoint")?
+                .candidates
+                .keys()
+                .collect::<Vec<_>>(),
+            [&locked, &node_modules],
+            "only candidates the run can delete take a measurement turn"
+        );
+        // Removing a worktree never depended on Cargo's locks, so a lockless
+        // target inside a stale worktree leaves that removal planned.
+        assert_eq!(
+            plan.manifest
+                .worktrees
+                .iter()
+                .find(|decision| decision.path == stale_worktree)
+                .context("missing stale worktree decision")?
+                .action,
+            WorktreeAction::Remove
+        );
+        // A run that does not coordinate with Cargo keeps its existing plan.
+        let uncoordinated = plan_cleanup_with_protections(
+            Some(&repo),
+            CleanupOptions {
+                cargo_lock_timeout: None,
+                ..coordinating_cleanup_options(false)
+            },
+            &[],
+            None,
+        )?;
+        assert_eq!(
+            planned(&uncoordinated, &lockless)?.action,
+            GeneratedDirAction::Delete
+        );
+        Ok(())
+    }
+
+    /// On December 1 each lockless target also cost a repository refresh and a
+    /// privileged ownership snapshot before execution refused it.
+    #[test]
+    fn lockless_target_costs_no_refresh_or_ownership_snapshot() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let lockless = repo.join("target");
+        fs::create_dir_all(&lockless)?;
+        fs::write(lockless.join("manifest.json"), "{}")?;
+        let aggregate = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate.clone())
+        };
+        let phases = RefCell::new(Vec::new());
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            phases.borrow_mut().push(phase.to_string());
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+
+        let run = cleanup_repositories_with_capture(
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+            CleanupOptions {
+                check_in_use: true,
+                ..coordinating_cleanup_options(true)
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(lockless.join("manifest.json").is_file());
+        assert_eq!(
+            planned(&run.manifest.repositories[0], &lockless)?.action,
+            GeneratedDirAction::ReportOnly
+        );
+        assert_eq!(*phases.borrow(), ["initial_plan"]);
+        let metrics = run
+            .manifest
+            .execution_metrics
+            .context("execution metrics are absent")?;
+        assert_eq!(metrics.repository_refreshes, 0);
+        assert_eq!(metrics.generated_deletions, 0);
+        assert!(
+            metrics.candidate_refusals.is_empty(),
+            "nothing was attempted, so nothing was refused: {:?}",
+            metrics.candidate_refusals
+        );
+        Ok(())
+    }
+
+    /// Planning and execution apply the same lock rule at different times. A
+    /// target whose locks disappear in between is kept, and the run says why.
+    #[test]
+    fn target_that_loses_its_locks_after_planning_is_refused_with_a_reason() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let target = cargo_fixture_with_locked_target(&repo)?;
+        let mut run = plan_cleanup_with_protections(
+            Some(&repo),
+            coordinating_cleanup_options(true),
+            &[],
+            None,
+        )?;
+        measure_cleanup_runs(
+            std::slice::from_mut(&mut run),
+            GENERATED_MEASUREMENT_MAX_ENTRIES,
+        )?;
+        assert_eq!(planned(&run, &target)?.action, GeneratedDirAction::Delete);
+
+        fs::remove_file(target.join("debug/.cargo-lock"))?;
+        let refusals = execute_cleanup_manifest(&run.manifest, ExecutionPass::Routine)?;
+
+        assert!(target.join("debug/deps/libfixture.rlib").is_file());
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].candidate, target);
+        assert_eq!(refusals[0].worktree, repo);
+        assert_eq!(
+            refusals[0].reason,
+            "it has no Cargo profile locks to coordinate"
+        );
+        assert_eq!(
+            planned(&run, &target)?.action,
+            GeneratedDirAction::Delete,
+            "the plan stays what was planned; the refusal is recorded beside it"
+        );
+        Ok(())
+    }
+
+    /// The whole scheduled path for one stale Cargo profile: planned with
+    /// complete epoch evidence, then judged under the profile locks by a fresh
+    /// probe. That probe must use the configured backend. Here the configured
+    /// helper cannot be reached, so the profile is kept and the run record
+    /// names the helper as the reason. The default backend never produces that
+    /// record: it either resets the profile or names itself.
+    #[test]
+    fn scheduled_profile_reset_is_judged_by_the_configured_ownership_backend() -> Result<()> {
+        let judged_by =
+            |policy: &OwnershipPolicy| -> Result<(bool, Vec<CandidateExecutionRefusal>)> {
+                let (temp, repo) = init_repo()?;
+                let repo = fs::canonicalize(repo)?;
+                let target = cargo_fixture_with_locked_target(&repo)?;
+                let profile = target.join("debug");
+                let stale = system_time_to_unix(SystemTime::now())
+                    .context("system time does not fit in Unix time")?
+                    - 30 * 86_400;
+                for path in [
+                    profile.join("deps/libfixture.rlib"),
+                    profile.join("deps"),
+                    profile.join(".cargo-lock"),
+                    profile.clone(),
+                ] {
+                    set_mtime(&path, stale)?;
+                }
+                let aggregate = temp.path().join("aggregate.json");
+                let write_root = |manifest: &RootCleanupManifest| {
+                    fs::write(&aggregate, serde_json::to_vec_pretty(manifest)?)?;
+                    Ok(aggregate.clone())
+                };
+                let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+                    record_execution_ownership(
+                        phase,
+                        paths.len(),
+                        ProcessOwnershipEvidence {
+                            observed_at_unix: 1_800_000_000,
+                            backend: "fixture".to_string(),
+                            protocol_version: None,
+                            helper_build_sha256: None,
+                            complete: true,
+                            error: None,
+                            observations: Vec::new(),
+                        },
+                        Duration::from_millis(1),
+                        metrics,
+                    )
+                };
+                let run = cleanup_repositories_with_progress(
+                    std::slice::from_ref(&repo),
+                    std::slice::from_ref(&repo),
+                    CleanupOptions {
+                        execute: true,
+                        stale_days: 10_000,
+                        generated_days: 7,
+                        generated_activity_only: false,
+                        check_in_use: true,
+                        generated_config: GeneratedDirConfig::from_names_with_default_sweeps(
+                            false,
+                            false,
+                            vec!["target".to_string()],
+                            Vec::new(),
+                            Vec::new(),
+                            vec![SweepStrategy {
+                                name: "target".to_string(),
+                                tool: SweepTool::CargoProfileReset,
+                                limit: SweepLimit::AgeDays { days: 7 },
+                            }],
+                        ),
+                        cargo_lock_timeout: Some(Duration::from_secs(10)),
+                        defer_lock_timeouts: false,
+                        pressure: None,
+                        pull_requests: None,
+                        now: now(),
+                    },
+                    &ExecutionOwnershipSource {
+                        policy,
+                        capture: &capture,
+                    },
+                    &write_root,
+                    Some(GeneratedMeasurementProgress::default()),
+                )?;
+                let planned_reset = planned(&run.manifest.repositories[0], &target)?
+                    .sweeps
+                    .iter()
+                    .flat_map(|sweep| &sweep.profile_candidates)
+                    .any(|candidate| {
+                        candidate.path == profile
+                            && candidate.action == SweepCandidateAction::Delete
+                    });
+                assert!(
+                    planned_reset,
+                    "the fixture profile was not planned for reset"
+                );
+                let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&aggregate)?)?;
+                let refusals = run
+                    .manifest
+                    .execution_metrics
+                    .context("execution metrics are absent")?
+                    .candidate_refusals;
+                assert_eq!(
+                    persisted["execution_metrics"]["candidate_refusals"]
+                        .as_array()
+                        .map(Vec::len),
+                    Some(refusals.len()),
+                    "the written run record carries every refusal"
+                );
+                Ok((profile.exists(), refusals))
+            };
+        let helper = ownership_protocol::PRIVILEGED_OWNERSHIP_BACKEND;
+
+        let unreachable_helper = TempDir::new()?;
+        let (kept, refusals) = judged_by(&OwnershipPolicy {
+            macos_backend: MacosOwnershipBackend::PrivilegedHelper,
+            helper_socket: unreachable_helper
+                .path()
+                .join("no-helper-is-listening.sock"),
+        })?;
+        assert!(kept, "an unreachable configured helper must fail closed");
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].candidate.ends_with("target/debug")
+                && refusals[0]
+                    .reason
+                    .contains(&format!("incomplete ownership evidence: {helper} reported")),
+            "{refusals:?}"
+        );
+
+        let (kept, refusals) = judged_by(&OwnershipPolicy::default())?;
+        assert!(
+            refusals
+                .iter()
+                .all(|refusal| !refusal.reason.contains(helper)),
+            "the default backend must not be reported as the helper: {refusals:?}"
+        );
+        assert_eq!(
+            kept,
+            !refusals.is_empty(),
+            "a kept profile is always explained by a recorded refusal: {refusals:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_records_name_the_executable_that_wrote_them() -> Result<()> {
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        let measured = completion_fixture_root(&repo, "node_modules", 2)?;
+        let aggregate = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate.clone())
+        };
+        let capture =
+            |_: &[PathBuf], _: &str, _: &mut ExecutionMetrics| -> ExecutionOwnershipSnapshot {
+                unreachable!("check_in_use is disabled for this fixture")
+            };
+        let mut run = cleanup_repositories_with_progress(
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+            coordinating_cleanup_options(false),
+            &ExecutionOwnershipSource {
+                policy: &OwnershipPolicy::default(),
+                capture: &capture,
+            },
+            &write_root,
+            Some(GeneratedMeasurementProgress::default()),
+        )?;
+
+        let identity = run
+            .manifest
+            .executable
+            .clone()
+            .context("the run did not identify its executable")?;
+        assert_eq!(identity.path, std::env::current_exe()?);
+        assert_eq!(
+            identity.sha256,
+            format!("{:x}", Sha256::digest(fs::read(std::env::current_exe()?)?))
+        );
+        let persisted: serde_json::Value = serde_json::from_slice(&fs::read(&aggregate)?)?;
+        assert_eq!(persisted["executable"]["sha256"], identity.sha256);
+        // The record with the added field is still the next run's ordering
+        // checkpoint; the manifest version did not have to change.
+        assert_eq!(
+            measurement_progress::resume_progress(
+                std::slice::from_ref(&aggregate),
+                std::slice::from_ref(&repo),
+                CleanupMode::DryRun,
+            )?
+            .attempts(&generated_dir_identity(&measured)?),
+            1
+        );
+
+        // A record that cannot vouch for its executable says nothing about it.
+        run.manifest.executable = None;
+        assert!(serde_json::to_value(&run.manifest)?
+            .get("executable")
+            .is_none());
         Ok(())
     }
 

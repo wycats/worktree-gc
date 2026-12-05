@@ -283,6 +283,21 @@ pub fn inventory(paths: &[PathBuf], options: InventoryOptions) -> Result<Invento
     inventory_with_root_limit(paths, options, None)
 }
 
+/// Completion passes spend a bounded allowance on one root at a time; ordinary
+/// inventory retains equal sharing. Used by the generated collector and schedule.
+pub(crate) fn measurement_budget(
+    remaining: u64,
+    roots: u64,
+    per_root: u64,
+    prefer_completion: bool,
+) -> u64 {
+    if prefer_completion {
+        remaining.min(per_root)
+    } else {
+        per_root.min(remaining.saturating_add(roots.saturating_sub(1)) / roots)
+    }
+}
+
 pub(crate) fn inventory_with_root_limit(
     paths: &[PathBuf],
     options: InventoryOptions,

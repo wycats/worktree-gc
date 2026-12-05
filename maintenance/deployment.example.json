@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "enabled": false,
+  "history_root": "/Volumes/Example/history_root",
+  "source": "/Volumes/Example/source",
+  "source_head": "0000000000000000000000000000000000000000",
+  "planning_runtime": "/Volumes/Example/planning_runtime",
+  "everyday_runtime": "/Volumes/Example/everyday_runtime",
+  "physical_ssd": "/Volumes/Example/physical_ssd",
+  "build_image": "/Volumes/Example/build_image",
+  "build_mount": "/Volumes/Example/build_mount",
+  "build_uuid": "00000000-0000-0000-0000-000000000002",
+  "gateway_root": "/Volumes/Example/gateway_root",
+  "capture_relative_path": "User/globalStorage/wycats.vscode-vercel/store/sqlite-v1/history.sqlite",
+  "planning_store": "00000000-0000-0000-0000-000000000001",
+  "everyday_store": "00000000-0000-0000-0000-000000000002",
+  "archive_mount": "/Volumes/Example/archive_mount",
+  "recovery_root": "/Volumes/Example/recovery_root",
+  "everyday_global": "/Volumes/Example/everyday_global",
+  "everyday_registry": "/Volumes/Example/everyday_registry",
+  "planning_installed": "/Volumes/Example/planning_installed",
+  "planning_global": "/Volumes/Example/planning_global",
+  "planning_archive": "/Volumes/Example/planning_archive",
+  "archive_uuid": "00000000-0000-0000-0000-000000000002",
+  "physical_uuid": "00000000-0000-0000-0000-000000000002",
+  "candidate_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "candidate_count": 37500,
+  "planning_data": "/Volumes/Example/planning_data",
+  "allowed_home": "/Volumes/Example/allowed_home",
+  "capture_restore_root": "/Volumes/Example/capture_restore_root",
+  "profiles": [
+    [
+      "planning",
+      "/Volumes/Example/planning",
+      "vscode"
+    ],
+    [
+      "everyday-code",
+      "/Volumes/Example/everyday",
+      "vscode"
+    ],
+    [
+      "codex-gateway",
+      "/Volumes/Example/gateway",
+      "gateway-report"
+    ]
+  ],
+  "capture_source_head": "0000000000000000000000000000000000000000"
+}

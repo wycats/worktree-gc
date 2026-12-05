@@ -1079,12 +1079,12 @@ fn classify_root_relationships(
     let mut by_id: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let mut by_canonical_path: BTreeMap<PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
     for (manifest_index, manifest) in manifests.iter().enumerate() {
-        for root_index in 0..manifest.roots.len() {
+        for (root_index, root) in manifest.roots.iter().enumerate() {
             by_id
-                .entry(manifest.roots[root_index].root_id.clone())
+                .entry(root.root_id.clone())
                 .or_default()
                 .push((manifest_index, root_index));
-            if let Some(path) = manifest.roots[root_index].canonical_path.as_ref() {
+            if let Some(path) = root.canonical_path.as_ref() {
                 by_canonical_path
                     .entry(path.clone())
                     .or_default()

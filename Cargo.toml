@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 keywords = ["git", "worktree", "cleanup", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/"]
+exclude = [".github/", "maintenance/"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }{ archive-suffix }"

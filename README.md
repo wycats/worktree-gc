@@ -1,6 +1,10 @@
 # worktree-gc
 
-`worktree-gc` triages and cleans stale Git worktrees.
+`worktree-gc` inventories development storage and reclaims eligible generated
+outputs while preserving source and active work. It also triages stale Git
+worktrees. The [maintenance baseline](docs/maintenance-baseline.md) distinguishes
+the nightly path, manual tools, application-owned archival, and retained
+implementations that are not installed features.
 
 It is conservative by default:
 
@@ -393,6 +397,108 @@ Use `--json` for the complete structured opportunity run. `--top` affects only
 the bounded human sections; the durable collector manifest retains every
 discovered artifact.
 
+### Completed artifact families
+
+The normal `scheduled` report can read an existing Maintainer trial retention
+record directly. Enroll the record once in private configuration:
+
+```toml
+[reports]
+maintainer_retention = ["/private/trials/current/RETENTION.json"]
+```
+
+Each run (including `scheduled --dry-run`) reads `currentFullGuestSets` afresh,
+so adding or retiring a trial in the owner's record does not require editing
+another index. The report carries the record's digest, owner, recorded state,
+per-trial retention reasons and review dates, next closeout, and retained
+cache/baseline references. It appears in both the normal console report and
+the aggregate manifest's `retention_review` field.
+
+This first adapter supports the Maintainer `currentFullGuestSets` shape: `owner`,
+`state`, `cache`, `preservedBaseline`, `previousGuestReleaseAuthorizedByThisRecord`,
+`reviewAt`, and `nextCloseout`, with guest entries containing `path`, `reason`,
+and `reviewAt`. `additionalPreservedGuestSet` and `compactExports` are optional.
+It does not guess membership from other JSON shapes or directory names. Missing,
+malformed, changed, or unsupported records are visible report issues and do not
+abort unrelated cleanup.
+
+All guest sets imported by this adapter remain **retained**. A stopped trial,
+passed check, old review date, compact export, or release flag does not establish
+retirement authority. Referenced caches and baselines are shown separately;
+they can retain shared blocks and are never scanned or counted again as family
+members. The report is appended after cleanup and cannot add deletion candidates.
+
+Measurements reuse the inventory scanner on the exact guest-set paths, bounded
+to 20,000 entries total and 5,000 per path (at most 128 paths and 16 records).
+After three seconds no more path scans start; a filesystem call already in
+progress is not forcibly interrupted. Missing paths, symlinks, aliases,
+overlaps, and incomplete scans cannot yield a summed reclaim floor. No archive
+payload is read and no restore is repeated.
+
+For retrospective investigation or a different owner's explicit evidence,
+`collect families` still correlates a supplied family declaration with saved
+inventory:
+
+```sh
+worktree-gc collect families \
+  --inventory-manifest inventory.json \
+  --family-manifest /private/cleanup/related-artifacts.json \
+  --json > family-review.json
+```
+
+A supplied private declaration names the related paths and points to existing
+records by SHA-256. It is not needed by the scheduled Maintainer adapter.
+`--family-manifest` is repeatable. A minimal example is:
+
+```json
+{
+  "family_version": 1,
+  "families": [{
+    "id": "finished-experiment",
+    "owner": "experiment owner",
+    "observed_at_unix": 1796400000,
+    "membership_complete": true,
+    "lineage": {"path": "/private/cleanup/original-experiment.json", "sha256": "<actual record digest>"},
+    "members": [{
+      "path": "/builds/experiment/benchmark-copy",
+      "disposition": "regenerable",
+      "release": {"path": "/private/cleanup/owner-release.json", "sha256": "<actual record digest>"}
+    }]
+  }]
+}
+```
+
+List the whole related set, including retained baselines. Member dispositions
+are `active`, `retained`, `unknown`, `regenerable`, or `archived`. `archived`
+requires `release`, `verification`, and `recovery` references, each with the
+same `path`/`sha256` structure. These reference the original proof's actual
+contract; a partial restore is not upgraded to full verification. No archive
+bytes are read. After retirement, add a family-level `retirement` reference to
+the existing completion receipt so it leaves the opportunity queue without
+discarding the historical measurements. Never rewrite old proof records to
+satisfy a newer contract.
+
+The human report separates recorded completed, retained/unresolved, and retired
+families. Completed families with large nonprivate allocation receive a review
+lane ahead of ordinary private-floor ordering. The signal is the **largest
+single member's nonprivate allocation**, never the sum of clone sizes and never
+a family reclaim estimate. A small private floor cannot hide a large completed
+snapshot family; external clone references can still prevent shared-block
+reclamation. Do not group unrelated paths merely by size, name or age: the
+lineage reference must support the owner's declared relationship.
+
+Only exact inventory nodes are correlated. Complete, disjoint members on
+one filesystem get a summed private floor; missing, conflicting, incomplete or
+cross-filesystem observations do not. Overlapping families are explicitly
+non-additive. Missing or changed proof records leave the family unresolved.
+Inputs and evidence reads are bounded, and their hashes and observation times
+remain in the report. This is a snapshot of recorded facts, **not current
+liveness, source identity, protection or deletion authority**. Refresh the
+inventory/owner records when preparing an actual batch, retain its approved
+recovery contract, and use the existing exact-batch retirement checks. Measure
+volume free space afterward, distinguishing image capacity from physical SSD
+space. No nightly deletion policy changes.
+
 ### Recoverable archived-child migration (opt-in, macOS)
 
 `codex-migration` packages the verified external-backup → first-party migration
@@ -699,6 +805,12 @@ Aggregate execution metrics record the helper backend,
 protocol version, helper executable SHA-256, requested-root count, observation
 count, duration, completeness, and any refusal.
 
+Two execution steps probe ownership again while they hold their own locks: the
+Cargo profile reset, once it has the profile locks, and the final check before a
+pull-request worktree removal. Both use the configured backend, so a step is
+judged by the same evidence source that planned it. A profile kept for
+incomplete evidence names the backend and its error in the run record.
+
 The controller narrows routine and pressure requests to actionable worktree
 roots. If a snapshot still exceeds the protocol's 2,048-root request bound, it
 uses bounded batches, requires one protocol version and helper digest across
@@ -730,6 +842,30 @@ delete root or explicitly configured generated directory name. Build caches
 (`.next`, `.turbo`, and `target`) otherwise use a tighter built-in window; other
 names use `generated_days`.
 
+Scheduled generated-directory measurement uses the existing collector's
+completion strategy: within the unchanged 2,000,000-entry global budget, it
+gives a candidate up to the existing 250,000-entry execution ceiling instead of
+splitting the allowance equally among every candidate. The aggregate run manifest retains only root
+identity and completion-attempt counts for ordering the next run. Less-attempted
+roots go first, so a root larger than the per-root ceiling cannot monopolize every
+night. A truncated attempt using only a small leftover allowance does not count
+as a full turn. Roots larger than the per-root ceiling remain incomplete and
+cannot be deleted; they need an explicitly scoped larger diagnostic inventory.
+
+The next scheduled run reads the latest matching-root, matching-mode aggregate
+manifest containing ordering progress. Intervening manual manifests without
+that field are skipped. Dry runs have their own ordering history and cannot
+advance the live schedule. An absent checkpoint starts a fresh rotation; invalid manifests are
+reported and ignored. A root keeps its attempt count while its path, inode, and
+modification time are unchanged. Device and filesystem numbers are left out of
+that comparison because they are reassigned at boot, which would otherwise
+restart the rotation after every restart. A replaced or rewritten root starts
+fresh. Every candidate's bytes
+are measured again, including previously complete roots. The ordering hints
+grant no deletion authority: incomplete measurements, current-use checks,
+protections, source checks and execution revalidation still fail closed. Neither
+the schedule nor cleanup eligibility changes.
+
 When `[cleanup.pull_requests]` is enabled, `worktree-gc` batches GitHub PR
 queries by retained head-branch metadata through the authenticated `gh` CLI,
 then requires an exact PR head-OID match. This finds squash- and rebase-merged
@@ -751,11 +887,26 @@ contended target is deferred to a later run, recorded under
 `~/.local/state/worktree-gc/inbox`), and does not prevent the remaining
 worktrees from being cleaned.
 
+A run with a Cargo lock timeout deletes a `target` directory only while holding
+its Cargo profile locks. A `target` with no `.cargo-lock` gives the run nothing
+to hold, and a missing lock is not evidence that the directory is unused. Such
+a directory is planned as report-only, with that reason, before any measurement
+budget is spent on it. It does not keep a stale worktree that contains it from
+being removed. If the locks disappear between planning and execution, execution
+keeps the directory and records the refusal.
+
 When `[pressure]` is configured, a scheduled run enters pressure mode when any
 configured root has less than `enter_free_space` available. It continues
 reclaiming pressure-only candidates until their filesystem reaches
 `target_free_space`, which provides hysteresis instead of repeatedly crossing a
 single threshold. Routine TTL candidates still run regardless of free space.
+
+Free space is observed per filesystem. Before planning, the run observes each
+configured root and each live worktree inside it. Generated candidates are
+found by planning itself, so their filesystems are checked afterwards: a
+candidate on a filesystem that was not yet observed, such as one behind a
+nested mount, is observed then. If that filesystem is under pressure, the
+candidates are classified once more with it included.
 
 Pressure mode lowers generated-directory and clean-worktree windows to the
 configured values. With `owner_free_generated = true`, pressure cleanup may
@@ -776,12 +927,25 @@ allocation, then the oldest activity. It refreshes and executes one exact
 candidate at a time; clean worktrees come last.
 The aggregate manifest records the policy, initial free-space observations,
 which decisions exist only because of pressure, and final free space after an
-executing run. Generated delete decisions also record logical, allocated, and
+executing run. It also records the path and SHA-256 of the file observed at the
+`worktree-gc` executable path before planning. Matching this to an install receipt
+requires replacing the installed program only while its job is idle;
+manifests written by earlier builds have no `executable` field. When execution
+declines a planned action, `execution_metrics.candidate_refusals` records the
+candidate and the reason, and the run summary lists them. When Git refuses a
+worktree removal, its exit status and error are
+recorded, then independent routine and pressure cleanup continue. There is no
+force retry or permission repair, and the failed checkout may be partially
+removed. Errors establishing protection or ownership safety still retain their
+existing fail-closed behavior. Decisions stay as
+planned, while `generated_deletions` and `realized_reclaim_bytes` count what
+was done. Generated delete decisions also record logical, allocated, and
 APFS-private bytes, filesystem identity, evidence time, entries visited, and
 whether the measurement completed. One sequential two-million-entry budget is
-shared across the entire initial plan, with at most 250,000 entries spent on
-one candidate, so very large candidate sets remain bounded, fair, and visibly
-partial. The controller checks live filesystem
+shared across the entire initial plan. One-off cleanup shares this budget with
+at most 250,000 entries per candidate; scheduled cleanup uses the completion
+rotation described above. Incomplete candidates remain visible and retained.
+The controller checks live filesystem
 availability after each deletion and stops once the target is reached.
 
 For a supervised recovery, `execute-generated` consumes one dry-run manifest
