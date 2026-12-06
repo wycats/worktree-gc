@@ -8354,9 +8354,16 @@ fn remove_generated_directory_with_timing(
             return Ok(GeneratedRemoval::Kept(reason));
         }
         let deletion_started = Instant::now();
-        let result = fs::remove_dir_all(&decision.path)
-            .map_err(Into::into)
-            .map(|()| GeneratedRemoval::Removed);
+        let result = match fs::remove_dir_all(&decision.path) {
+            Ok(()) => Ok(GeneratedRemoval::Removed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GeneratedRemoval::Absent),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(GeneratedRemoval::Kept(format!(
+                    "generated directory removal was refused by permissions (directory may be partially removed); no chmod retry: {error}"
+                )))
+            }
+            Err(error) => Err(error.into()),
+        };
         if let Some(timing) = timing {
             timing.record_deletion(deletion_started.elapsed());
         }
@@ -12833,6 +12840,111 @@ mod tests {
         );
         assert!(persisted["pressure"]["final_observations"].is_array());
         git_output(&repo, ["worktree", "unlock", blocked.to_str().unwrap()])?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_generated_removal_records_refusal_and_continues() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreWritable(PathBuf);
+        impl Drop for RestoreWritable {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let (temp, repo) = init_repo()?;
+        let repo = fs::canonicalize(repo)?;
+        fs::write(repo.join(".gitignore"), "out/\n")?;
+        git_output(&repo, ["add", ".gitignore"])?;
+        git_output(&repo, ["commit", "-m", "Ignore generated out"])?;
+
+        let blocked = repo.join("a-blocked/out");
+        let removable = repo.join("b-removable/out");
+        let old =
+            system_time_to_unix(SystemTime::now()).context("invalid fixture time")? - 40 * 86_400;
+        for dir in [&blocked, &removable] {
+            fs::create_dir_all(dir)?;
+            let file = dir.join("artifact");
+            fs::write(&file, "regenerable fixture")?;
+            set_mtime(&file, old)?;
+            set_mtime(dir, old)?;
+        }
+        let _restore = RestoreWritable(blocked.clone());
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o555))?;
+        set_mtime(&blocked, old)?;
+
+        let aggregate_path = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate_path.clone())
+        };
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+
+        let run = cleanup_repositories_with_capture(
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+            CleanupOptions {
+                execute: true,
+                stale_days: 30,
+                generated_days: 30,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::from_names(
+                    false,
+                    vec!["out".to_string()],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: None,
+                pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
+                now: SystemTime::now(),
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(blocked.exists(), "read-only generated dir must remain");
+        assert!(
+            !removable.exists(),
+            "later writable generated dir must still be deleted"
+        );
+        let refusals = &run
+            .manifest
+            .execution_metrics
+            .as_ref()
+            .unwrap()
+            .candidate_refusals;
+        assert_eq!(refusals.len(), 1, "{refusals:#?}");
+        assert_eq!(refusals[0].candidate, blocked);
+        assert!(
+            refusals[0].reason.contains("refused by permissions")
+                && refusals[0].reason.contains("no chmod retry"),
+            "{refusals:#?}"
+        );
         Ok(())
     }
 
