@@ -6479,7 +6479,11 @@ fn is_macos_app_bundle_boundary(directory: &Path) -> Result<bool> {
         match fs::symlink_metadata(&marker) {
             Ok(metadata) if metadata.is_file() => return Ok(true),
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -8354,16 +8358,7 @@ fn remove_generated_directory_with_timing(
             return Ok(GeneratedRemoval::Kept(reason));
         }
         let deletion_started = Instant::now();
-        let result = match fs::remove_dir_all(&decision.path) {
-            Ok(()) => Ok(GeneratedRemoval::Removed),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GeneratedRemoval::Absent),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                Ok(GeneratedRemoval::Kept(format!(
-                    "generated directory removal was refused by permissions (directory may be partially removed); no chmod retry: {error}"
-                )))
-            }
-            Err(error) => Err(error.into()),
-        };
+        let result = classify_generated_removal_result(fs::remove_dir_all(&decision.path));
         if let Some(timing) = timing {
             timing.record_deletion(deletion_started.elapsed());
         }
@@ -8383,6 +8378,19 @@ fn remove_generated_directory_with_timing(
         )?;
     }
     remove()
+}
+
+fn classify_generated_removal_result(result: io::Result<()>) -> Result<GeneratedRemoval> {
+    match result {
+        Ok(()) => Ok(GeneratedRemoval::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GeneratedRemoval::Absent),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(GeneratedRemoval::Kept(format!(
+                "generated directory removal was refused by permissions (directory may be partially removed); no chmod retry: {error}"
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn write_deferred_cargo_action(
@@ -9520,10 +9528,12 @@ mod tests {
             "binary",
         )?;
 
-        // Normal ignored `out/` and a `.app`-named dir without Info.plist are still discovered.
+        // Normal ignored `out/` and a `.app`-named dir without `Info.plist` — even when
+        // `Contents` is a regular file — are still discovered rather than aborting traversal.
         fs::create_dir_all(repo.join("out"))?;
         fs::write(repo.join("out/bundle.js"), "console.log('out');")?;
         fs::create_dir_all(repo.join("demo.app/out"))?;
+        fs::write(repo.join("demo.app/Contents"), "not a bundle directory")?;
         fs::write(repo.join("demo.app/out/file.js"), "console.log('demo');")?;
 
         // Untracked `.app` bundle with a direct `git ls-files` path inside it must also be skipped.
@@ -12843,6 +12853,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn classify_generated_removal_result_handles_permission_denied() -> Result<()> {
+        assert_eq!(
+            classify_generated_removal_result(Ok(()))?,
+            GeneratedRemoval::Removed
+        );
+        assert_eq!(
+            classify_generated_removal_result(Err(io::Error::from(io::ErrorKind::NotFound)))?,
+            GeneratedRemoval::Absent
+        );
+        match classify_generated_removal_result(Err(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )))? {
+            GeneratedRemoval::Kept(reason) => {
+                assert!(
+                    reason.contains("refused by permissions") && reason.contains("no chmod retry"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Kept refusal, got {other:?}"),
+        }
+        assert!(classify_generated_removal_result(Err(io::Error::other("io failure"))).is_err());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn permission_denied_generated_removal_records_refusal_and_continues() -> Result<()> {
@@ -12856,6 +12891,23 @@ mod tests {
         }
 
         let (temp, repo) = init_repo()?;
+        // Privileged users (e.g. root with CAP_DAC_OVERRIDE in containers) can
+        // delete entries inside 0o555 directories; skip the OS-enforced assertion
+        // if the current process bypasses read-only directory permissions.
+        let probe = temp.path().join("dac-probe");
+        fs::create_dir_all(&probe)?;
+        fs::write(probe.join("artifact"), "probe")?;
+        {
+            let _restore_probe = RestoreWritable(probe.clone());
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o555))?;
+            match fs::remove_dir_all(&probe) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::remove_dir_all(&probe)?;
+
         let repo = fs::canonicalize(repo)?;
         fs::write(repo.join(".gitignore"), "out/\n")?;
         git_output(&repo, ["add", ".gitignore"])?;
