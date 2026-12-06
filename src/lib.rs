@@ -6343,6 +6343,10 @@ fn generated_candidates(
             relative.push(component.as_os_str());
             let name = component.as_os_str().to_string_lossy();
             let path = worktree.path.join(&relative);
+            if is_macos_app_bundle_boundary(&path)? {
+                matched = true;
+                break;
+            }
             let Some(action) = config.candidate_action(&path, &name) else {
                 if config.recognizes_name(&name) {
                     matched = true;
@@ -6392,7 +6396,7 @@ fn discover_generated_descendants(
 
     let mut stack = vec![(root, listed.to_path_buf())];
     while let Some((directory, relative)) = stack.pop() {
-        if is_repository_boundary(&directory)? {
+        if is_repository_boundary(&directory)? || is_macos_app_bundle_boundary(&directory)? {
             continue;
         }
 
@@ -6418,7 +6422,9 @@ fn discover_generated_descendants(
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 continue;
             }
-            if is_repository_boundary(&entry.path())? {
+            if is_repository_boundary(&entry.path())?
+                || is_macos_app_bundle_boundary(&entry.path())?
+            {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -6454,6 +6460,37 @@ fn is_repository_boundary(directory: &Path) -> Result<bool> {
             )
         }),
     }
+}
+
+/// Treat macOS `.app` bundles containing `Info.plist` as opaque so generated-dir
+/// cleanup never deletes `out/` or `build/` directories embedded inside cached app bundles.
+fn is_macos_app_bundle_boundary(directory: &Path) -> Result<bool> {
+    let is_app_name = directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.len() > ".app".len() && name.ends_with(".app"));
+    if !is_app_name {
+        return Ok(false);
+    }
+    for marker in [
+        directory.join("Contents").join("Info.plist"),
+        directory.join("Info.plist"),
+    ] {
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) if metadata.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect macOS app bundle boundary in {}",
+                        directory.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn git_generated_path_listing(
@@ -9447,6 +9484,80 @@ mod tests {
         );
         assert!(config.sweep_strategies_for(&selected, "target").len() >= 2);
         assert!(config.sweep_strategies_for(&unrelated, "target").is_empty());
+    }
+
+    #[test]
+    fn generated_candidates_skip_macos_app_bundle_internals() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        fs::write(repo.join(".gitignore"), ".vscode-test/\nout/\ndemo.app/\n")?;
+        git_output(&repo, ["add", ".gitignore"])?;
+        git_output(&repo, ["commit", "-m", "Add gitignore rules"])?;
+
+        // Ignored `.app` bundle with Info.plist must be skipped as an opaque boundary.
+        fs::create_dir_all(repo.join(".vscode-test/TestApp.app/Contents/Resources/app/out"))?;
+        fs::write(
+            repo.join(".vscode-test/TestApp.app/Contents/Info.plist"),
+            "<plist/>",
+        )?;
+        fs::write(
+            repo.join(".vscode-test/TestApp.app/Contents/Resources/app/out/index.js"),
+            "console.log('app');",
+        )?;
+        fs::create_dir_all(
+            repo.join(".vscode-test/TestApp.app/Contents/Resources/app/node_modules/pkg/build"),
+        )?;
+        fs::write(
+            repo.join(
+                ".vscode-test/TestApp.app/Contents/Resources/app/node_modules/pkg/build/binding.node",
+            ),
+            "binary",
+        )?;
+
+        // Normal ignored `out/` and a `.app`-named dir without Info.plist are still discovered.
+        fs::create_dir_all(repo.join("out"))?;
+        fs::write(repo.join("out/bundle.js"), "console.log('out');")?;
+        fs::create_dir_all(repo.join("demo.app/out"))?;
+        fs::write(repo.join("demo.app/out/file.js"), "console.log('demo');")?;
+
+        // Untracked `.app` bundle with a direct `git ls-files` path inside it must also be skipped.
+        fs::create_dir_all(repo.join("Embedded.app/Contents/Resources/app/out"))?;
+        fs::write(repo.join("Embedded.app/Contents/Info.plist"), "<plist/>")?;
+        fs::write(
+            repo.join("Embedded.app/Contents/Resources/app/out/index.js"),
+            "console.log('embedded');",
+        )?;
+
+        let canonical_repo = fs::canonicalize(&repo)?;
+        let worktree = inspect_worktree(
+            RawWorktree {
+                path: canonical_repo.clone(),
+                ..RawWorktree::default()
+            },
+            &canonical_repo,
+            now(),
+        )?;
+
+        let config = GeneratedDirConfig::from_names(
+            false,
+            vec![
+                "out".to_string(),
+                "build".to_string(),
+                "node_modules".to_string(),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let candidates = generated_candidates(&worktree, &config)?;
+        let relatives = candidates
+            .iter()
+            .map(|candidate| candidate.relative.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            relatives,
+            vec![PathBuf::from("demo.app/out"), PathBuf::from("out")]
+        );
+        Ok(())
     }
 
     #[test]
