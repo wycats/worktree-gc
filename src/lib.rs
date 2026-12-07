@@ -13842,10 +13842,29 @@ mod tests {
         Ok(())
     }
 
+    fn cleanup_repositories_in_temp(
+        temp: &TempDir,
+        roots: &[PathBuf],
+        repositories: &[PathBuf],
+        options: CleanupOptions,
+    ) -> Result<RootCleanupRun> {
+        let aggregate_path = temp.path().join("aggregate.json");
+        let ownership = OwnershipPolicy::default();
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            capture_execution_open_handles_with_policy(paths, phase, metrics, &ownership)
+        };
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate_path.clone())
+        };
+        cleanup_repositories_with_capture(roots, repositories, options, &capture, &write_root)
+    }
+
     #[test]
     fn pressure_target_must_fit_the_configured_filesystem() -> Result<()> {
         let temp = TempDir::new()?;
-        let error = cleanup_repositories(
+        let error = cleanup_repositories_in_temp(
+            &temp,
             &[temp.path().to_path_buf()],
             &[],
             CleanupOptions {
@@ -14105,7 +14124,8 @@ mod tests {
         fs::write(sibling.join(".next/cache/sibling"), "sibling")?;
 
         let selected = fs::canonicalize(selected)?;
-        let run = cleanup_repositories(
+        let run = cleanup_repositories_in_temp(
+            &temp,
             std::slice::from_ref(&selected),
             std::slice::from_ref(&repo),
             CleanupOptions {
@@ -14145,7 +14165,8 @@ mod tests {
         fs::remove_dir_all(&missing)?;
         let scope = fs::canonicalize(scope)?;
 
-        let run = cleanup_repositories(
+        let run = cleanup_repositories_in_temp(
+            &temp,
             std::slice::from_ref(&scope),
             std::slice::from_ref(&repo),
             CleanupOptions {
