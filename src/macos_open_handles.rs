@@ -20,7 +20,11 @@ const MAXPATHLEN: usize = 1024;
 const MAX_PROCESSES: usize = 4_096;
 const MAX_FDS_PER_PROCESS: usize = 65_536;
 const MAX_REGIONS_PER_PROCESS: usize = 131_072;
-const MAX_REGIONS_TOTAL: usize = 2_000_000;
+// PROC_PIDREGIONPATHINFO walks anonymous regions as well as file-backed
+// mappings, so Chromium/Electron-heavy macOS desktops routinely exceed 2M total
+// virtual-memory regions across all processes while holding far fewer file paths.
+const MAX_REGIONS_TOTAL: usize = 16_000_000;
+const TIME_BUDGET_CHECK_INTERVAL: usize = 1_024;
 const MAX_OPEN_PATHS: usize = 1_000_000;
 const MAX_PROCESS_PATH_OBSERVATIONS: usize = 2_000_000;
 #[cfg(not(test))]
@@ -280,8 +284,10 @@ fn mapped_vnode_paths(
 ) -> io::Result<Option<Vec<PathBuf>>> {
     let mut address = 0_u64;
     let mut paths = Vec::new();
-    for _ in 0..MAX_REGIONS_PER_PROCESS {
-        ensure_time_budget(started)?;
+    for region_index in 0..MAX_REGIONS_PER_PROCESS {
+        if region_index % TIME_BUDGET_CHECK_INTERVAL == 0 {
+            ensure_time_budget(started)?;
+        }
         if *regions_seen >= MAX_REGIONS_TOTAL {
             return Err(resource_limit(format!(
                 "native open-handle snapshot exceeded {MAX_REGIONS_TOTAL} memory regions"
