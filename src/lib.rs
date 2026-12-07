@@ -6343,6 +6343,10 @@ fn generated_candidates(
             relative.push(component.as_os_str());
             let name = component.as_os_str().to_string_lossy();
             let path = worktree.path.join(&relative);
+            if is_macos_app_bundle_boundary(&path)? {
+                matched = true;
+                break;
+            }
             let Some(action) = config.candidate_action(&path, &name) else {
                 if config.recognizes_name(&name) {
                     matched = true;
@@ -6392,7 +6396,7 @@ fn discover_generated_descendants(
 
     let mut stack = vec![(root, listed.to_path_buf())];
     while let Some((directory, relative)) = stack.pop() {
-        if is_repository_boundary(&directory)? {
+        if is_repository_boundary(&directory)? || is_macos_app_bundle_boundary(&directory)? {
             continue;
         }
 
@@ -6418,7 +6422,9 @@ fn discover_generated_descendants(
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 continue;
             }
-            if is_repository_boundary(&entry.path())? {
+            if is_repository_boundary(&entry.path())?
+                || is_macos_app_bundle_boundary(&entry.path())?
+            {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -6454,6 +6460,41 @@ fn is_repository_boundary(directory: &Path) -> Result<bool> {
             )
         }),
     }
+}
+
+/// Treat macOS `.app` bundles containing `Info.plist` as opaque so generated-dir
+/// cleanup never deletes `out/` or `build/` directories embedded inside cached app bundles.
+fn is_macos_app_bundle_boundary(directory: &Path) -> Result<bool> {
+    let is_app_name = directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.len() > ".app".len() && name.ends_with(".app"));
+    if !is_app_name {
+        return Ok(false);
+    }
+    for marker in [
+        directory.join("Contents").join("Info.plist"),
+        directory.join("Info.plist"),
+    ] {
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) if metadata.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect macOS app bundle boundary in {}",
+                        directory.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn git_generated_path_listing(
@@ -8317,9 +8358,7 @@ fn remove_generated_directory_with_timing(
             return Ok(GeneratedRemoval::Kept(reason));
         }
         let deletion_started = Instant::now();
-        let result = fs::remove_dir_all(&decision.path)
-            .map_err(Into::into)
-            .map(|()| GeneratedRemoval::Removed);
+        let result = classify_generated_removal_result(fs::remove_dir_all(&decision.path));
         if let Some(timing) = timing {
             timing.record_deletion(deletion_started.elapsed());
         }
@@ -8339,6 +8378,19 @@ fn remove_generated_directory_with_timing(
         )?;
     }
     remove()
+}
+
+fn classify_generated_removal_result(result: io::Result<()>) -> Result<GeneratedRemoval> {
+    match result {
+        Ok(()) => Ok(GeneratedRemoval::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GeneratedRemoval::Absent),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(GeneratedRemoval::Kept(format!(
+                "generated directory removal was refused by permissions (directory may be partially removed); no chmod retry: {error}"
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn write_deferred_cargo_action(
@@ -9447,6 +9499,82 @@ mod tests {
         );
         assert!(config.sweep_strategies_for(&selected, "target").len() >= 2);
         assert!(config.sweep_strategies_for(&unrelated, "target").is_empty());
+    }
+
+    #[test]
+    fn generated_candidates_skip_macos_app_bundle_internals() -> Result<()> {
+        let (_temp, repo) = init_repo()?;
+        fs::write(repo.join(".gitignore"), ".vscode-test/\nout/\ndemo.app/\n")?;
+        git_output(&repo, ["add", ".gitignore"])?;
+        git_output(&repo, ["commit", "-m", "Add gitignore rules"])?;
+
+        // Ignored `.app` bundle with Info.plist must be skipped as an opaque boundary.
+        fs::create_dir_all(repo.join(".vscode-test/TestApp.app/Contents/Resources/app/out"))?;
+        fs::write(
+            repo.join(".vscode-test/TestApp.app/Contents/Info.plist"),
+            "<plist/>",
+        )?;
+        fs::write(
+            repo.join(".vscode-test/TestApp.app/Contents/Resources/app/out/index.js"),
+            "console.log('app');",
+        )?;
+        fs::create_dir_all(
+            repo.join(".vscode-test/TestApp.app/Contents/Resources/app/node_modules/pkg/build"),
+        )?;
+        fs::write(
+            repo.join(
+                ".vscode-test/TestApp.app/Contents/Resources/app/node_modules/pkg/build/binding.node",
+            ),
+            "binary",
+        )?;
+
+        // Normal ignored `out/` and a `.app`-named dir without `Info.plist` — even when
+        // `Contents` is a regular file — are still discovered rather than aborting traversal.
+        fs::create_dir_all(repo.join("out"))?;
+        fs::write(repo.join("out/bundle.js"), "console.log('out');")?;
+        fs::create_dir_all(repo.join("demo.app/out"))?;
+        fs::write(repo.join("demo.app/Contents"), "not a bundle directory")?;
+        fs::write(repo.join("demo.app/out/file.js"), "console.log('demo');")?;
+
+        // Untracked `.app` bundle with a direct `git ls-files` path inside it must also be skipped.
+        fs::create_dir_all(repo.join("Embedded.app/Contents/Resources/app/out"))?;
+        fs::write(repo.join("Embedded.app/Contents/Info.plist"), "<plist/>")?;
+        fs::write(
+            repo.join("Embedded.app/Contents/Resources/app/out/index.js"),
+            "console.log('embedded');",
+        )?;
+
+        let canonical_repo = fs::canonicalize(&repo)?;
+        let worktree = inspect_worktree(
+            RawWorktree {
+                path: canonical_repo.clone(),
+                ..RawWorktree::default()
+            },
+            &canonical_repo,
+            now(),
+        )?;
+
+        let config = GeneratedDirConfig::from_names(
+            false,
+            vec![
+                "out".to_string(),
+                "build".to_string(),
+                "node_modules".to_string(),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let candidates = generated_candidates(&worktree, &config)?;
+        let relatives = candidates
+            .iter()
+            .map(|candidate| candidate.relative.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            relatives,
+            vec![PathBuf::from("demo.app/out"), PathBuf::from("out")]
+        );
+        Ok(())
     }
 
     #[test]
@@ -12722,6 +12850,153 @@ mod tests {
         );
         assert!(persisted["pressure"]["final_observations"].is_array());
         git_output(&repo, ["worktree", "unlock", blocked.to_str().unwrap()])?;
+        Ok(())
+    }
+
+    #[test]
+    fn classify_generated_removal_result_handles_permission_denied() -> Result<()> {
+        assert_eq!(
+            classify_generated_removal_result(Ok(()))?,
+            GeneratedRemoval::Removed
+        );
+        assert_eq!(
+            classify_generated_removal_result(Err(io::Error::from(io::ErrorKind::NotFound)))?,
+            GeneratedRemoval::Absent
+        );
+        match classify_generated_removal_result(Err(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )))? {
+            GeneratedRemoval::Kept(reason) => {
+                assert!(
+                    reason.contains("refused by permissions") && reason.contains("no chmod retry"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Kept refusal, got {other:?}"),
+        }
+        assert!(classify_generated_removal_result(Err(io::Error::other("io failure"))).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_generated_removal_records_refusal_and_continues() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreWritable(PathBuf);
+        impl Drop for RestoreWritable {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let (temp, repo) = init_repo()?;
+        // Privileged users (e.g. root with CAP_DAC_OVERRIDE in containers) can
+        // delete entries inside 0o555 directories; skip the OS-enforced assertion
+        // if the current process bypasses read-only directory permissions.
+        let probe = temp.path().join("dac-probe");
+        fs::create_dir_all(&probe)?;
+        fs::write(probe.join("artifact"), "probe")?;
+        {
+            let _restore_probe = RestoreWritable(probe.clone());
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o555))?;
+            match fs::remove_dir_all(&probe) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::remove_dir_all(&probe)?;
+
+        let repo = fs::canonicalize(repo)?;
+        fs::write(repo.join(".gitignore"), "out/\n")?;
+        git_output(&repo, ["add", ".gitignore"])?;
+        git_output(&repo, ["commit", "-m", "Ignore generated out"])?;
+
+        let blocked = repo.join("a-blocked/out");
+        let removable = repo.join("b-removable/out");
+        let old =
+            system_time_to_unix(SystemTime::now()).context("invalid fixture time")? - 40 * 86_400;
+        for dir in [&blocked, &removable] {
+            fs::create_dir_all(dir)?;
+            let file = dir.join("artifact");
+            fs::write(&file, "regenerable fixture")?;
+            set_mtime(&file, old)?;
+            set_mtime(dir, old)?;
+        }
+        let _restore = RestoreWritable(blocked.clone());
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o555))?;
+        set_mtime(&blocked, old)?;
+
+        let aggregate_path = temp.path().join("aggregate.json");
+        let write_root = |manifest: &RootCleanupManifest| {
+            fs::write(&aggregate_path, serde_json::to_vec_pretty(manifest)?)?;
+            Ok(aggregate_path.clone())
+        };
+        let capture = |paths: &[PathBuf], phase: &str, metrics: &mut ExecutionMetrics| {
+            record_execution_ownership(
+                phase,
+                paths.len(),
+                ProcessOwnershipEvidence {
+                    observed_at_unix: 1_800_000_000,
+                    backend: "fixture".to_string(),
+                    protocol_version: None,
+                    helper_build_sha256: None,
+                    complete: true,
+                    error: None,
+                    observations: Vec::new(),
+                },
+                Duration::from_millis(1),
+                metrics,
+            )
+        };
+
+        let run = cleanup_repositories_with_capture(
+            std::slice::from_ref(&repo),
+            std::slice::from_ref(&repo),
+            CleanupOptions {
+                execute: true,
+                stale_days: 30,
+                generated_days: 30,
+                generated_activity_only: true,
+                check_in_use: true,
+                generated_config: GeneratedDirConfig::from_names(
+                    false,
+                    vec!["out".to_string()],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                cargo_lock_timeout: None,
+                defer_lock_timeouts: false,
+                pressure: None,
+                pull_requests: None,
+                worktree_archive: None,
+                prune_pnpm_store: false,
+                now: SystemTime::now(),
+            },
+            &capture,
+            &write_root,
+        )?;
+
+        assert!(blocked.exists(), "read-only generated dir must remain");
+        assert!(
+            !removable.exists(),
+            "later writable generated dir must still be deleted"
+        );
+        let refusals = &run
+            .manifest
+            .execution_metrics
+            .as_ref()
+            .unwrap()
+            .candidate_refusals;
+        assert_eq!(refusals.len(), 1, "{refusals:#?}");
+        assert_eq!(refusals[0].candidate, blocked);
+        assert!(
+            refusals[0].reason.contains("refused by permissions")
+                && refusals[0].reason.contains("no chmod retry"),
+            "{refusals:#?}"
+        );
         Ok(())
     }
 
